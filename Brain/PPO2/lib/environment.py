@@ -1,12 +1,11 @@
 import multiprocessing as mp
-from collections import deque
 from typing import Optional, List, Dict, Callable
 import numpy as np
 import gymnasium as gym
 from gymnasium import spaces
 from abc import ABC, abstractmethod
 from Brain.Common.env_components import BasicState
-from Brain.Common.DataFeature import Prices, OriginalDataFeature
+from Brain.Common.DataFeature import Prices, OriginalDataFeature, VOL_FLOOR, VOL_LONG_SPAN
 
 
 
@@ -21,10 +20,9 @@ class State_time_step(BasicState):
         deadzone_threshold: float,
         rebalance_threshold: float,
         w1_step_return: float,
-        downside_window_size: int ,
         w2_downside_ratio: float,
-        weight_scale:float,
-        **kwargs,
+        downside_clip_sigma: float,
+        weight_scale: float,
     ):
         super().__init__(
             bars_count=bars_count,
@@ -33,17 +31,18 @@ class State_time_step(BasicState):
             default_slippage=default_slippage,
             N_steps=N_steps,
         )
-        assert int(downside_window_size) >= 1, "downside_window_size must be >= 1"
         assert float(w2_downside_ratio) >= 0.0, "w2_downside_ratio must be >= 0.0"
+        assert float(downside_clip_sigma) > 0.0, "downside_clip_sigma must be > 0.0"
         assert float(weight_scale) > 0.0, "weight_scale must be > 0.0"
 
         self.deadzone_threshold = deadzone_threshold
         self.rebalance_threshold = rebalance_threshold
-        self.downside_window_size = int(downside_window_size)
-        self.return_history = deque(maxlen=self.downside_window_size)
+        self.downside_clip_sigma = float(downside_clip_sigma)
+        self._vol_alpha = 2.0 / (float(VOL_LONG_SPAN) + 1.0)
+        self._ewma_var = float(VOL_FLOOR * VOL_FLOOR)
 
         self.weights = {
-            "weight_scale":float(weight_scale),
+            "weight_scale": float(weight_scale),
             "w1_step_return": float(w1_step_return),
             "w2_downside_ratio": float(w2_downside_ratio),
         }
@@ -74,6 +73,32 @@ class State_time_step(BasicState):
     def getStateShape(self):
         return self.bars_count, len(self.info_list) + 1
 
+    def _init_causal_ewma_var(self) -> float:
+        """
+        Warms up strictly causal EWMA RMS return variance (matching VOL_LONG_SPAN,
+        adjust=False) over historical closes strictly prior to self._offset.
+        Uses only self._prices.close[start : self._offset] with zero look-ahead.
+        """
+        start = max(0, self._offset - self.bars_count)
+        window_closes = np.maximum(
+            np.asarray(self._prices.close[start : self._offset], dtype=np.float64),
+            1e-8,
+        )
+        if window_closes.size < 2:
+            return float(VOL_FLOOR * VOL_FLOOR)
+
+        log_rets = np.log(window_closes[1:] / window_closes[:-1])
+        sq_rets = log_rets * log_rets
+        ewma_var = float(sq_rets[0])
+        one_minus_alpha = 1.0 - self._vol_alpha
+        for r_sq in sq_rets[1:]:
+            ewma_var = one_minus_alpha * ewma_var + self._vol_alpha * float(r_sq)
+        return ewma_var
+
+    def _current_sigma_prev(self) -> float:
+        """Returns causal ex-ante volatility sigma_{t-1} floored at VOL_FLOOR."""
+        return max(float(np.sqrt(max(self._ewma_var, 0.0))), float(VOL_FLOOR))
+
     def reset(self, prices: Prices, offset: int):
         assert offset >= self.bars_count - 1
         self._prices = prices
@@ -81,7 +106,7 @@ class State_time_step(BasicState):
         self.position = 0.0
         self.game_steps = 0
         self._prev_close = float(self._prices.close[self._offset - 1])
-        self.return_history.clear()
+        self._ewma_var = self._init_causal_ewma_var()
         self.last_step_return = 0.0
         self.last_gross_return = 0.0
         self.last_cost = 0.0
@@ -92,44 +117,39 @@ class State_time_step(BasicState):
         self.equity = 1.0
         self.net_pnl_pct = 0.0
 
-    def calculate_downside_risk_numpy(self, returns) -> float:
+    def calculate_step_downside_penalty(
+        self, gross_p_return: float, sigma_prev: float
+    ) -> float:
         """
-        Computes fixed-window semi-deviation (downside risk) normalized by
-        self.downside_window_size to eliminate early-episode small-N denominator spikes.
-        """
-        if len(returns) == 0:
-            return 0.0
-        downside_diff = np.maximum(0.0, -np.asarray(returns, dtype=np.float64))
-        squared_downside = downside_diff ** 2
-        return float(np.sqrt(np.sum(squared_downside) / float(self.downside_window_size)))
+        Computes a strictly Markovian, causal-volatility-normalized, C^1 Huberized
+        quadratic downside risk penalty in linear return units:
 
-    def calculate_step_downside_penalty(self, current_p_return: float) -> float:
+            x = max(0, -gross_p_return) / sigma_prev
+            h_C(x) = x^2                if x <= C
+                   = 2 * C * x - C^2    if x > C
+            penalty = h_C(x) * sigma_prev
+
+        Evaluated on mark-to-market gross_p_return so exit friction never triggers
+        spurious downside penalties. Strictly convex in position p for x <= C,
+        inducing scale-invariant interior position sizing p* in (0, 1).
         """
-        Computes the exact single-step marginal downside risk expansion caused by
-        current_p_return over the active rolling window, scaled consistently with w1_step_return.
-        Eliminates sliding-window drop-off ratchet artifacts by comparing the same prior window
-        before and after appending current_p_return.
-        """
-        w2 = self.weights["w2_downside_ratio"]
-        if w2 <= 0.0 or current_p_return >= 0.0:
-            self.return_history.append(float(current_p_return))
+        if self.weights["w2_downside_ratio"] <= 0.0 or gross_p_return >= 0.0:
             return 0.0
 
-        # Prior window of at most (W - 1) completed step returns
-        prior_slice = (
-            list(self.return_history)[-(self.downside_window_size - 1) :]
-            if self.downside_window_size > 1
-            else []
+        safe_sigma = max(float(sigma_prev), float(VOL_FLOOR))
+        assert np.isfinite(safe_sigma) and safe_sigma > 0.0, (
+            f"Invalid causal sigma_prev: {sigma_prev}"
         )
-        self.return_history.append(float(current_p_return))
 
-        prev_dr = self.calculate_downside_risk_numpy(prior_slice)
-        curr_dr = self.calculate_downside_risk_numpy(
-            prior_slice + [float(current_p_return)]
-        )
-        downside_delta = max(0.0, curr_dr - prev_dr)
+        loss = max(0.0, -float(gross_p_return))
+        z_down = loss / safe_sigma
+        c = self.downside_clip_sigma
+        if z_down <= c:
+            huber_sq = z_down * z_down
+        else:
+            huber_sq = 2.0 * c * z_down - c * c
 
-        return downside_delta
+        return float(huber_sq * safe_sigma)
 
     def step(self, action: float):
         """
@@ -185,14 +205,26 @@ class State_time_step(BasicState):
         self.equity = float(np.exp(self.cum_log_return))
         self.net_pnl_pct = float((self.equity - 1.0) * 100.0)
 
-        self._prev_close = close_price
-        downside_penalty = self.calculate_step_downside_penalty(current_p_return)
+        # Evaluate causal ex-ante sigma_{t-1} BEFORE incorporating current bar close
+        sigma_prev = self._current_sigma_prev()
+        downside_penalty = self.calculate_step_downside_penalty(
+            gross_p_return=gross_p_return,
+            sigma_prev=sigma_prev,
+        )
         self.last_downside_penalty = downside_penalty
+
+        # Advance causal EWMA variance state with current bar close-to-close return for step t+1
+        bar_cc_log_ret = float(np.log(close_price / safe_prev_close))
+        self._ewma_var = (
+            (1.0 - self._vol_alpha) * self._ewma_var
+            + self._vol_alpha * (bar_cc_log_ret * bar_cc_log_ret)
+        )
+        self._prev_close = close_price
 
         # Risk-adjusted single-step net portfolio reward
         reward = float(
-            self.weights['weight_scale'] *  self.weights["w1_step_return"] * current_p_return - 
-            self.weights['weight_scale'] * self.weights["w2_downside_ratio"] * downside_penalty
+            self.weights["weight_scale"] * self.weights["w1_step_return"] * current_p_return
+            - self.weights["weight_scale"] * self.weights["w2_downside_ratio"] * downside_penalty
         )
 
         # Advance time offset and check termination/truncation
@@ -318,8 +350,8 @@ class TrainingEnv(BaseTradingEnv):
             "deadzone_threshold": cfg_training.DEADZONE_THRESHOLD,
             "rebalance_threshold": cfg_training.REBALANCE_THRESHOLD,
             "w1_step_return": cfg_training.W1_STEP_RETURN,
-            "downside_window_size": cfg_training.DOWNSIDE_WINDOW_SIZE,
             "w2_downside_ratio": cfg_training.W2_DOWNSIDE_RATIO,
+            "downside_clip_sigma": cfg_training.DOWNSIDE_CLIP_SIGMA,
             "weight_scale": cfg_training.WEIGHT_SCALE,
         }
 

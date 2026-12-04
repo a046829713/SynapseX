@@ -88,8 +88,8 @@ class PPO2Engine:
         self.nlayers = int(self.cfg.NLAYERS)
         self.portfolio_dim = int(self.cfg.PORTFOLIO_DIM)
         self.w1_step_return = float(self.cfg.W1_STEP_RETURN)
-        self.downside_window_size = int(self.cfg.DOWNSIDE_WINDOW_SIZE)
         self.w2_downside_ratio = float(self.cfg.W2_DOWNSIDE_RATIO)
+        self.downside_clip_sigma = float(self.cfg.DOWNSIDE_CLIP_SIGMA)
         self.weight_scale = float(self.cfg.WEIGHT_SCALE)
         self.episode_steps = int(self.cfg.EPISODE_STEPS)
         self.init_log_std = float(getattr(self.cfg, "INIT_LOG_STD", 0.0))
@@ -331,8 +331,8 @@ class PPO2Engine:
             deadzone_threshold=self.deadzone_threshold,
             rebalance_threshold=self.rebalance_threshold,
             w1_step_return=self.w1_step_return,
-            downside_window_size=self.downside_window_size,
             w2_downside_ratio=self.w2_downside_ratio,
+            downside_clip_sigma=self.downside_clip_sigma,
             weight_scale=self.weight_scale,
         )
         ob_space = spaces.Dict({
@@ -520,8 +520,8 @@ class PPO2Engine:
             commission_perc=self.commission_perc,
             default_slippage=self.default_slippage,
             w1_step_return=self.w1_step_return,
-            downside_window_size=self.downside_window_size,
             w2_downside_ratio=self.w2_downside_ratio,
+            downside_clip_sigma=self.downside_clip_sigma,
             weight_scale=self.weight_scale,
             episode_steps=self.episode_steps,
             test_start_date=effective_start,
@@ -818,8 +818,8 @@ class PPO2Engine:
             commission_perc=self.commission_perc,
             default_slippage=self.default_slippage,
             w1_step_return=self.w1_step_return,
-            downside_window_size=self.downside_window_size,
             w2_downside_ratio=self.w2_downside_ratio,
+            downside_clip_sigma=self.downside_clip_sigma,
             weight_scale=self.weight_scale,
             episode_steps=self.episode_steps,
             eval_batch_size=self.eval_batch_size,
@@ -871,8 +871,8 @@ class PPO2Engine:
                 commission_perc=self.commission_perc,
                 default_slippage=self.default_slippage,
                 w1_step_return=self.w1_step_return,
-                downside_window_size=self.downside_window_size,
                 w2_downside_ratio=self.w2_downside_ratio,
+                downside_clip_sigma=self.downside_clip_sigma,
                 weight_scale=self.weight_scale,
                 episode_steps=self.episode_steps,
                 eval_batch_size=self.eval_batch_size,

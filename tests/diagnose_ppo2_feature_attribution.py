@@ -264,8 +264,8 @@ def sample_observation_windows(
         deadzone_threshold=float(cfg.DEADZONE_THRESHOLD),
         rebalance_threshold=float(cfg.REBALANCE_THRESHOLD),
         w1_step_return=float(cfg.W1_STEP_RETURN),
-        downside_window_size=int(cfg.DOWNSIDE_WINDOW_SIZE),
         w2_downside_ratio=float(cfg.W2_DOWNSIDE_RATIO),
+        downside_clip_sigma=float(cfg.DOWNSIDE_CLIP_SIGMA),
         weight_scale=float(cfg.WEIGHT_SCALE),
     )
 

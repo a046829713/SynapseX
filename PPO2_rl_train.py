@@ -471,6 +471,8 @@ class PPO2:
         episode_trades = np.zeros(num_workers, dtype=np.int64)
         episode_turnover = np.zeros(num_workers, dtype=np.float64)
         episode_abs_pos_sum = np.zeros(num_workers, dtype=np.float64)
+        episode_mid_pos_steps = np.zeros(num_workers, dtype=np.int64)
+        episode_downside_pen = np.zeros(num_workers, dtype=np.float64)
         episode_steps = np.zeros(num_workers, dtype=np.int64)
         episode_count = 0
         total_steps = 0
@@ -483,6 +485,13 @@ class PPO2:
         recent_episode_cost_pct = []
         recent_episode_trades = []
         recent_episode_avg_abs_pos = []
+        recent_episode_mid_pos_pct = []
+        recent_episode_step_delta = []
+        recent_episode_downside_pen = []
+
+        downside_reward_scale = float(self.cfg_training.WEIGHT_SCALE) * float(
+            self.cfg_training.W2_DOWNSIDE_RATIO
+        )
 
         total_rollout_steps = num_workers * horizon_steps
         current_comm, current_slip = self.compute_friction_rates(iteration)
@@ -547,11 +556,15 @@ class PPO2:
                     )
                     episode_rewards += rewards
                     for w_idx, info_w in enumerate(infos):
+                        pos_w = abs(float(info_w.get("position", 0.0)))
                         episode_cost[w_idx] += float(info_w.get("cost", 0.0))
                         episode_trades[w_idx] += int(bool(info_w.get("traded", False)))
                         episode_turnover[w_idx] += float(info_w.get("turnover", 0.0))
-                        episode_abs_pos_sum[w_idx] += abs(
-                            float(info_w.get("position", 0.0))
+                        episode_abs_pos_sum[w_idx] += pos_w
+                        if 0.10 < pos_w < 0.90:
+                            episode_mid_pos_steps[w_idx] += 1
+                        episode_downside_pen[w_idx] += downside_reward_scale * float(
+                            info_w.get("downside_penalty", 0.0)
                         )
                     episode_steps += 1
                     total_steps += num_workers
@@ -567,12 +580,22 @@ class PPO2:
                             trades_i = int(episode_trades[i])
                             turnover_i = float(episode_turnover[i])
                             avg_abs_pos_i = float(episode_abs_pos_sum[i] / steps_i)
+                            mid_pos_pct_i = float(
+                                100.0 * episode_mid_pos_steps[i] / steps_i
+                            )
+                            step_delta_i = (
+                                float(turnover_i / trades_i) if trades_i > 0 else 0.0
+                            )
+                            down_pen_i = float(episode_downside_pen[i])
 
                             recent_episode_returns.append(ret_i)
                             recent_episode_net_pnl_pct.append(net_pnl_pct_i)
                             recent_episode_cost_pct.append(cost_pct_i)
                             recent_episode_trades.append(trades_i)
                             recent_episode_avg_abs_pos.append(avg_abs_pos_i)
+                            recent_episode_mid_pos_pct.append(mid_pos_pct_i)
+                            recent_episode_step_delta.append(step_delta_i)
+                            recent_episode_downside_pen.append(down_pen_i)
 
                             sym = infos[i].get("instrument", current_symbols[i])
                             pos = infos[i].get("position", 0.0)
@@ -581,7 +604,8 @@ class PPO2:
                                 f"Steps: {episode_steps[i]:04d} | Return: {ret_i:+.4f} | "
                                 f"NetPnL: {net_pnl_pct_i:+.2f}% | Cost: {cost_pct_i:.2f}% | "
                                 f"Trades: {trades_i:03d} | Turnover: {turnover_i:5.2f} | "
-                                f"Avg|Pos|: {avg_abs_pos_i:.2f} | End Pos: {pos:+.2f} | "
+                                f"Avg|Pos|: {avg_abs_pos_i:.2f} | MidPos: {mid_pos_pct_i:4.1f}% | "
+                                f"DownPen: {down_pen_i:.4f} | End Pos: {pos:+.2f} | "
                                 f"TotalSteps: {total_steps:07d}"
                             )
                             # Reset worker i with next symbol from round-robin queue
@@ -594,6 +618,8 @@ class PPO2:
                             episode_trades[i] = 0
                             episode_turnover[i] = 0.0
                             episode_abs_pos_sum[i] = 0.0
+                            episode_mid_pos_steps[i] = 0
+                            episode_downside_pen[i] = 0.0
                             episode_steps[i] = 0
 
                 # 2. Compute Bootstrap value & GAE
@@ -633,6 +659,9 @@ class PPO2:
                     win_100_str = f"{np.mean([p > 0.0 for p in net_pnl_100]) * 100.0:.1f}%"
                     trades_100_str = f"{np.mean(recent_episode_trades[-100:]):.1f}"
                     avg_pos_100_str = f"{np.mean(recent_episode_avg_abs_pos[-100:]):.2f}"
+                    mid_pos_100_str = f"{np.mean(recent_episode_mid_pos_pct[-100:]):.1f}%"
+                    step_delta_100_str = f"{np.mean(recent_episode_step_delta[-100:]):.2f}"
+                    down_pen_100_str = f"{np.mean(recent_episode_downside_pen[-100:]):.4f}"
                 else:
                     avg_ret_str = "N/A"
                     med_ret_100_str = "N/A"
@@ -641,6 +670,9 @@ class PPO2:
                     win_100_str = "N/A"
                     trades_100_str = "N/A"
                     avg_pos_100_str = "N/A"
+                    mid_pos_100_str = "N/A"
+                    step_delta_100_str = "N/A"
+                    down_pen_100_str = "N/A"
 
                 upd_str = f"Upd: {metrics['n_updates']:02d}/{metrics['total_updates']:02d}"
                 if metrics["kl_early_stop"]:
@@ -665,7 +697,8 @@ class PPO2:
                     f"AvgRet(20): {avg_ret_str} | MedRet(100): {med_ret_100_str} | "
                     f"NetPnL(100): {net_pnl_100_str} | Cost(100): {cost_100_str} | "
                     f"Win(100): {win_100_str} | Trades(100): {trades_100_str} | "
-                    f"Avg|Pos|(100): {avg_pos_100_str}"
+                    f"Avg|Pos|(100): {avg_pos_100_str} | MidPos(100): {mid_pos_100_str} | "
+                    f"StepDelta(100): {step_delta_100_str} | DownPen(100): {down_pen_100_str}"
                 )
 
                 # 5. Checkpoint Saving

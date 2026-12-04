@@ -97,8 +97,8 @@ class PPO2Evaluator:
         commission_perc: float = 0.00045,
         default_slippage: float = 0.00025,
         w1_step_return: float = 1.0,
-        downside_window_size: int = 60,
-        w2_downside_ratio: float = 0.5,
+        w2_downside_ratio: float = 0.10,
+        downside_clip_sigma: float = 5.0,
         weight_scale: float = 100.0,
         episode_steps: int = 500,
         test_start_date: Optional[str] = None,
@@ -113,8 +113,8 @@ class PPO2Evaluator:
         self.commission_perc = commission_perc
         self.default_slippage = default_slippage
         self.w1_step_return = w1_step_return
-        self.downside_window_size = int(downside_window_size)
         self.w2_downside_ratio = float(w2_downside_ratio)
+        self.downside_clip_sigma = float(downside_clip_sigma)
         self.weight_scale = float(weight_scale)
         self.episode_steps = episode_steps
         self.test_start_date = test_start_date
@@ -135,8 +135,8 @@ class PPO2Evaluator:
             deadzone_threshold=self.deadzone_threshold,
             rebalance_threshold=self.rebalance_threshold,
             w1_step_return=self.w1_step_return,
-            downside_window_size=self.downside_window_size,
             w2_downside_ratio=self.w2_downside_ratio,
+            downside_clip_sigma=self.downside_clip_sigma,
             weight_scale=self.weight_scale,
         )
 
