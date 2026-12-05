@@ -63,12 +63,25 @@ class State_time_step(BasicState):
         self.equity = 1.0
         self.net_pnl_pct = 0.0
 
-    def set_friction(self, commission_perc: float, default_slippage: float):
+    def set_commission(self, commission_perc: float):
         """
-        Dynamically updates commission and slippage rates for curriculum friction annealing.
+        Dynamically updates commission rate for curriculum annealing.
         """
-        self.commission_perc = float(commission_perc)
-        self.default_slippage = float(default_slippage)
+        val = float(commission_perc)
+        assert np.isfinite(val) and val >= 0.0, (
+            f"commission_perc must be finite and >= 0.0, got {commission_perc}"
+        )
+        self.commission_perc = val
+
+    def set_slippage(self, default_slippage: float):
+        """
+        Dynamically updates slippage rate for curriculum annealing.
+        """
+        val = float(default_slippage)
+        assert np.isfinite(val) and val >= 0.0, (
+            f"default_slippage must be finite and >= 0.0, got {default_slippage}"
+        )
+        self.default_slippage = val
 
     def set_downside_ratio(self, w2_downside_ratio: float):
         """
@@ -323,15 +336,17 @@ class BaseTradingEnv(gym.Env, ABC):
             }
         return {}
 
-    def set_friction(self, commission_perc: float, default_slippage: float):
+    def set_commission(self, commission_perc: float):
         """
-        Forwards dynamic commission and slippage update to underlying state.
+        Forwards dynamic commission rate update to underlying state.
         """
-        if hasattr(self._state, "set_friction"):
-            self._state.set_friction(commission_perc, default_slippage)
-        else:
-            self._state.commission_perc = float(commission_perc)
-            self._state.default_slippage = float(default_slippage)
+        self._state.set_commission(commission_perc)
+
+    def set_slippage(self, default_slippage: float):
+        """
+        Forwards dynamic slippage rate update to underlying state.
+        """
+        self._state.set_slippage(default_slippage)
 
     def set_downside_ratio(self, w2_downside_ratio: float):
         """
@@ -461,9 +476,11 @@ def _subproc_worker(remote, parent_remote, env_fn):
                 remote.send(obs)
             elif cmd == "get_spaces":
                 remote.send((env.observation_space, env.action_space))
-            elif cmd == "set_friction":
-                commission_perc, default_slippage = data
-                env.set_friction(commission_perc, default_slippage)
+            elif cmd == "set_commission":
+                env.set_commission(float(data))
+                remote.send(True)
+            elif cmd == "set_slippage":
+                env.set_slippage(float(data))
                 remote.send(True)
             elif cmd == "set_downside_ratio":
                 env.set_downside_ratio(float(data))
@@ -568,37 +585,44 @@ class SubprocVecEnv:
             list(infos),
         )
 
-    def set_friction(self, commission_perc: float, default_slippage: float):
-        """
-        Broadcasts dynamic friction parameters (commission and slippage) to all worker processes.
-        """
+    def _broadcast_scalar(self, cmd: str, value: float, param_name: str):
+        val = float(value)
+        assert np.isfinite(val) and val >= 0.0, (
+            f"{param_name} must be finite and >= 0.0, got {value}"
+        )
         for remote in self.remotes:
-            remote.send(
-                ("set_friction", (float(commission_perc), float(default_slippage)))
-            )
+            remote.send((cmd, val))
         results = [remote.recv() for remote in self.remotes]
         for res in results:
             if isinstance(res, tuple) and len(res) == 2 and res[0] == "error":
-                raise RuntimeError(f"Error setting friction in env worker: {res[1]}")
+                raise RuntimeError(
+                    f"Error setting {param_name} in env worker: {res[1]}"
+                )
         return results
+
+    def set_commission(self, commission_perc: float):
+        """
+        Broadcasts dynamic commission rate to all worker processes.
+        """
+        return self._broadcast_scalar(
+            "set_commission", commission_perc, "commission_perc"
+        )
+
+    def set_slippage(self, default_slippage: float):
+        """
+        Broadcasts dynamic slippage rate to all worker processes.
+        """
+        return self._broadcast_scalar(
+            "set_slippage", default_slippage, "default_slippage"
+        )
 
     def set_downside_ratio(self, w2_downside_ratio: float):
         """
         Broadcasts dynamic downside risk penalty ratio w2 to all worker processes.
         """
-        val = float(w2_downside_ratio)
-        assert np.isfinite(val) and val >= 0.0, (
-            f"w2_downside_ratio must be finite and >= 0.0, got {w2_downside_ratio}"
+        return self._broadcast_scalar(
+            "set_downside_ratio", w2_downside_ratio, "w2_downside_ratio"
         )
-        for remote in self.remotes:
-            remote.send(("set_downside_ratio", val))
-        results = [remote.recv() for remote in self.remotes]
-        for res in results:
-            if isinstance(res, tuple) and len(res) == 2 and res[0] == "error":
-                raise RuntimeError(
-                    f"Error setting downside ratio in env worker: {res[1]}"
-                )
-        return results
 
     def close(self):
         if self.closed:

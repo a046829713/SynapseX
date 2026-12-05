@@ -2,7 +2,7 @@ import os
 import time
 from datetime import datetime
 from collections import deque
-from typing import Optional, Dict, Any, Tuple
+from typing import Optional, Dict, Any
 import hydra
 import numpy as np
 import torch
@@ -18,6 +18,7 @@ from Brain.Common.grad_diagnostics import (
     group_grad_norms,
 )
 from Brain.PPO2.lib.Agent import PPO2Agent
+from Brain.PPO2.lib.annealing import ScalarAnnealer
 from Brain.PPO2.lib.environment import TrainingEnv, SubprocVecEnv
 from Brain.PPO2.lib.experience import RolloutBuffer
 import torch.nn as nn
@@ -103,6 +104,7 @@ class PPO2:
     def __init__(self, cfg: DictConfig):
         self.config = cfg
         self.cfg_training = cfg.training
+        self._prepare_annealers()
         self._prepare_device()
         self._prepare_symbols()
         self._prepare_env()
@@ -115,80 +117,43 @@ class PPO2:
         )
         self.model_tool = ModelTool()
 
-    def compute_friction_rates(self, iteration: int) -> Tuple[float, float]:
-        """
-        Computes dynamic commission and slippage rates for curriculum learning friction annealing.
-        """
-        if not getattr(self.cfg_training, "ENABLE_FRICTION_ANNEALING", False):
-            return (
-                float(self.cfg_training.MODEL_DEFAULT_COMMISSION_PERC_TRAING),
-                float(self.cfg_training.DEFAULT_SLIPPAGE),
+    def _prepare_annealers(self):
+        self.commission_annealer: Optional[ScalarAnnealer] = (
+            ScalarAnnealer(
+                start_value=float(self.cfg_training.COMMISSION_START),
+                target_value=float(self.cfg_training.COMMISSION_TARGET),
+                start_iter=int(self.cfg_training.COMMISSION_ANNEAL_START_ITER),
+                end_iter=int(self.cfg_training.COMMISSION_ANNEAL_END_ITER),
+                schedule=str(self.cfg_training.COMMISSION_SCHEDULE),
+                name="commission",
             )
-
-        start_iter = int(self.cfg_training.FRICTION_ANNEAL_START_ITER)
-        end_iter = int(self.cfg_training.FRICTION_ANNEAL_END_ITER)
-        comm_start = float(self.cfg_training.COMMISSION_START)
-        comm_target = float(self.cfg_training.COMMISSION_TARGET)
-        slip_start = float(self.cfg_training.SLIPPAGE_START)
-        slip_target = float(self.cfg_training.SLIPPAGE_TARGET)
-        sched = str(self.cfg_training.FRICTION_SCHEDULE).lower()
-
-        if iteration <= start_iter:
-            prog = 0.0
-        elif iteration >= end_iter:
-            prog = 1.0
-        else:
-            span = max(1, end_iter - start_iter)
-            if sched == "linear":
-                prog = (iteration - start_iter) / span
-            else:  # cosine
-                prog = 0.5 * (1.0 - np.cos(np.pi * (iteration - start_iter) / span))
-
-        cur_comm = float(comm_start + (comm_target - comm_start) * prog)
-        cur_slip = float(slip_start + (slip_target - slip_start) * prog)
-        
-        return cur_comm, cur_slip
-
-    def compute_downside_ratio(self, iteration: int) -> float:
-        """
-        Computes dynamic quadratic downside risk penalty weight w2 for curriculum annealing.
-        Mirrors compute_friction_rates() with optional delayed warm-up start_iter.
-        """
-        if not getattr(self.cfg_training, "ENABLE_DOWNSIDE_ANNEALING", False):
-            return float(self.cfg_training.W2_DOWNSIDE_RATIO)
-
-        start_iter = int(self.cfg_training.DOWNSIDE_ANNEAL_START_ITER)
-        end_iter = int(self.cfg_training.DOWNSIDE_ANNEAL_END_ITER)
-        w2_start = float(self.cfg_training.W2_DOWNSIDE_START)
-        w2_target = float(self.cfg_training.W2_DOWNSIDE_TARGET)
-        sched = str(self.cfg_training.DOWNSIDE_SCHEDULE).lower()
-
-        assert end_iter >= start_iter, (
-            f"DOWNSIDE_ANNEAL_END_ITER ({end_iter}) must be >= "
-            f"DOWNSIDE_ANNEAL_START_ITER ({start_iter})"
+            if getattr(self.cfg_training, "ENABLE_COMMISSION_ANNEALING", False)
+            else None
         )
-        assert np.isfinite(w2_start) and w2_start >= 0.0, (
-            f"W2_DOWNSIDE_START must be finite and >= 0.0, got {w2_start}"
+        self.slippage_annealer: Optional[ScalarAnnealer] = (
+            ScalarAnnealer(
+                start_value=float(self.cfg_training.SLIPPAGE_START),
+                target_value=float(self.cfg_training.SLIPPAGE_TARGET),
+                start_iter=int(self.cfg_training.SLIPPAGE_ANNEAL_START_ITER),
+                end_iter=int(self.cfg_training.SLIPPAGE_ANNEAL_END_ITER),
+                schedule=str(self.cfg_training.SLIPPAGE_SCHEDULE),
+                name="slippage",
+            )
+            if getattr(self.cfg_training, "ENABLE_SLIPPAGE_ANNEALING", False)
+            else None
         )
-        assert np.isfinite(w2_target) and w2_target >= 0.0, (
-            f"W2_DOWNSIDE_TARGET must be finite and >= 0.0, got {w2_target}"
+        self.downside_annealer: Optional[ScalarAnnealer] = (
+            ScalarAnnealer(
+                start_value=float(self.cfg_training.W2_DOWNSIDE_START),
+                target_value=float(self.cfg_training.W2_DOWNSIDE_TARGET),
+                start_iter=int(self.cfg_training.DOWNSIDE_ANNEAL_START_ITER),
+                end_iter=int(self.cfg_training.DOWNSIDE_ANNEAL_END_ITER),
+                schedule=str(self.cfg_training.DOWNSIDE_SCHEDULE),
+                name="downside_ratio",
+            )
+            if getattr(self.cfg_training, "ENABLE_DOWNSIDE_ANNEALING", False)
+            else None
         )
-        assert sched in ("linear", "cosine"), (
-            f"Unsupported DOWNSIDE_SCHEDULE '{sched}'; expected 'linear' or 'cosine'"
-        )
-
-        if iteration <= start_iter:
-            prog = 0.0
-        elif iteration >= end_iter:
-            prog = 1.0
-        else:
-            span = max(1, end_iter - start_iter)
-            if sched == "linear":
-                prog = (iteration - start_iter) / span
-            else:  # cosine
-                prog = 0.5 * (1.0 - np.cos(np.pi * (iteration - start_iter) / span))
-
-        return float(w2_start + (w2_target - w2_start) * prog)
 
     def _prepare_device(self):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -531,11 +496,27 @@ class PPO2:
         recent_episode_downside_pen = []
 
         total_rollout_steps = num_workers * horizon_steps
-        current_comm, current_slip = self.compute_friction_rates(iteration)
-        self.vec_env.set_friction(current_comm, current_slip)
-        last_friction = (current_comm, current_slip)
+        current_comm = (
+            self.commission_annealer.compute(iteration)
+            if self.commission_annealer is not None
+            else float(self.cfg_training.MODEL_DEFAULT_COMMISSION_PERC_TRAING)
+        )
+        self.vec_env.set_commission(current_comm)
+        last_comm = current_comm
 
-        current_w2 = self.compute_downside_ratio(iteration)
+        current_slip = (
+            self.slippage_annealer.compute(iteration)
+            if self.slippage_annealer is not None
+            else float(self.cfg_training.DEFAULT_SLIPPAGE)
+        )
+        self.vec_env.set_slippage(current_slip)
+        last_slip = current_slip
+
+        current_w2 = (
+            self.downside_annealer.compute(iteration)
+            if self.downside_annealer is not None
+            else float(self.cfg_training.W2_DOWNSIDE_RATIO)
+        )
         self.vec_env.set_downside_ratio(current_w2)
         last_w2 = current_w2
         downside_reward_scale = float(self.cfg_training.WEIGHT_SCALE) * current_w2
@@ -545,24 +526,33 @@ class PPO2:
             f"Workers: {num_workers} | Horizon/Worker: {horizon_steps} | "
             f"Total Rollout Steps: {total_rollout_steps} | Batch Size: {batch_size} | "
             f"PPO Epochs: {ppo_epochs} | Device: {self.device} | "
-            f"Initial Friction: {current_comm * 10000:.1f}/{current_slip * 10000:.1f}bps | "
+            f"Initial Comm: {current_comm * 10000:.1f}bps | "
+            f"Initial Slip: {current_slip * 10000:.1f}bps | "
             f"Initial W2: {current_w2:.4f}"
         )
 
         try:
             while True:
-                current_comm, current_slip = self.compute_friction_rates(iteration)
-                if (current_comm, current_slip) != last_friction:
-                    self.vec_env.set_friction(current_comm, current_slip)
-                    last_friction = (current_comm, current_slip)
+                if self.commission_annealer is not None:
+                    current_comm = self.commission_annealer.compute(iteration)
+                    if current_comm != last_comm:
+                        self.vec_env.set_commission(current_comm)
+                        last_comm = current_comm
 
-                current_w2 = self.compute_downside_ratio(iteration)
-                if current_w2 != last_w2:
-                    self.vec_env.set_downside_ratio(current_w2)
-                    last_w2 = current_w2
-                    downside_reward_scale = (
-                        float(self.cfg_training.WEIGHT_SCALE) * current_w2
-                    )
+                if self.slippage_annealer is not None:
+                    current_slip = self.slippage_annealer.compute(iteration)
+                    if current_slip != last_slip:
+                        self.vec_env.set_slippage(current_slip)
+                        last_slip = current_slip
+
+                if self.downside_annealer is not None:
+                    current_w2 = self.downside_annealer.compute(iteration)
+                    if current_w2 != last_w2:
+                        self.vec_env.set_downside_ratio(current_w2)
+                        last_w2 = current_w2
+                        downside_reward_scale = (
+                            float(self.cfg_training.WEIGHT_SCALE) * current_w2
+                        )
 
                 # 1. Rollout sampling across all N workers
                 for _ in range(horizon_steps):
@@ -729,14 +719,13 @@ class PPO2:
                 if metrics["kl_early_stop"]:
                     upd_str += " [KL Stop]"
 
-                friction_str = (
-                    f"Friction: {current_comm * 10000:.1f}/{current_slip * 10000:.1f}bps"
-                )
+                comm_str = f"Comm: {current_comm * 10000:.1f}bps"
+                slip_str = f"Slip: {current_slip * 10000:.1f}bps"
                 w2_str = f"W2: {current_w2:.4f}"
 
                 print(
                     f"[Iter #{iteration:04d}] Steps: {total_steps:07d} | FPS: {fps:6.1f} | "
-                    f"{upd_str} | {friction_str} | {w2_str} | "
+                    f"{upd_str} | {comm_str} | {slip_str} | {w2_str} | "
                     f"PiLoss: {metrics['policy_loss']:+.4f} | ValueLoss: {metrics['value_loss']:.4f} | "
                     f"Entropy: {metrics['entropy']:+.4f} | KL: {metrics['approx_kl']:.5f} | "
                     f"ClipFrac: {metrics['clipfrac']:.3f} | ExplainedVariance: {metrics['explained_variance']:+.3f} | "
