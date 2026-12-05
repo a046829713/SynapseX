@@ -149,6 +149,47 @@ class PPO2:
         
         return cur_comm, cur_slip
 
+    def compute_downside_ratio(self, iteration: int) -> float:
+        """
+        Computes dynamic quadratic downside risk penalty weight w2 for curriculum annealing.
+        Mirrors compute_friction_rates() with optional delayed warm-up start_iter.
+        """
+        if not getattr(self.cfg_training, "ENABLE_DOWNSIDE_ANNEALING", False):
+            return float(self.cfg_training.W2_DOWNSIDE_RATIO)
+
+        start_iter = int(self.cfg_training.DOWNSIDE_ANNEAL_START_ITER)
+        end_iter = int(self.cfg_training.DOWNSIDE_ANNEAL_END_ITER)
+        w2_start = float(self.cfg_training.W2_DOWNSIDE_START)
+        w2_target = float(self.cfg_training.W2_DOWNSIDE_TARGET)
+        sched = str(self.cfg_training.DOWNSIDE_SCHEDULE).lower()
+
+        assert end_iter >= start_iter, (
+            f"DOWNSIDE_ANNEAL_END_ITER ({end_iter}) must be >= "
+            f"DOWNSIDE_ANNEAL_START_ITER ({start_iter})"
+        )
+        assert np.isfinite(w2_start) and w2_start >= 0.0, (
+            f"W2_DOWNSIDE_START must be finite and >= 0.0, got {w2_start}"
+        )
+        assert np.isfinite(w2_target) and w2_target >= 0.0, (
+            f"W2_DOWNSIDE_TARGET must be finite and >= 0.0, got {w2_target}"
+        )
+        assert sched in ("linear", "cosine"), (
+            f"Unsupported DOWNSIDE_SCHEDULE '{sched}'; expected 'linear' or 'cosine'"
+        )
+
+        if iteration <= start_iter:
+            prog = 0.0
+        elif iteration >= end_iter:
+            prog = 1.0
+        else:
+            span = max(1, end_iter - start_iter)
+            if sched == "linear":
+                prog = (iteration - start_iter) / span
+            else:  # cosine
+                prog = 0.5 * (1.0 - np.cos(np.pi * (iteration - start_iter) / span))
+
+        return float(w2_start + (w2_target - w2_start) * prog)
+
     def _prepare_device(self):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         print(f"--DEVICE--: {self.device}")
@@ -489,21 +530,23 @@ class PPO2:
         recent_episode_step_delta = []
         recent_episode_downside_pen = []
 
-        downside_reward_scale = float(self.cfg_training.WEIGHT_SCALE) * float(
-            self.cfg_training.W2_DOWNSIDE_RATIO
-        )
-
         total_rollout_steps = num_workers * horizon_steps
         current_comm, current_slip = self.compute_friction_rates(iteration)
         self.vec_env.set_friction(current_comm, current_slip)
         last_friction = (current_comm, current_slip)
+
+        current_w2 = self.compute_downside_ratio(iteration)
+        self.vec_env.set_downside_ratio(current_w2)
+        last_w2 = current_w2
+        downside_reward_scale = float(self.cfg_training.WEIGHT_SCALE) * current_w2
 
         print(f"\n{'=' * 30} Starting Multi-Instrument PPO2 Training {'=' * 30}")
         print(
             f"Workers: {num_workers} | Horizon/Worker: {horizon_steps} | "
             f"Total Rollout Steps: {total_rollout_steps} | Batch Size: {batch_size} | "
             f"PPO Epochs: {ppo_epochs} | Device: {self.device} | "
-            f"Initial Friction: {current_comm * 10000:.1f}/{current_slip * 10000:.1f}bps"
+            f"Initial Friction: {current_comm * 10000:.1f}/{current_slip * 10000:.1f}bps | "
+            f"Initial W2: {current_w2:.4f}"
         )
 
         try:
@@ -512,6 +555,14 @@ class PPO2:
                 if (current_comm, current_slip) != last_friction:
                     self.vec_env.set_friction(current_comm, current_slip)
                     last_friction = (current_comm, current_slip)
+
+                current_w2 = self.compute_downside_ratio(iteration)
+                if current_w2 != last_w2:
+                    self.vec_env.set_downside_ratio(current_w2)
+                    last_w2 = current_w2
+                    downside_reward_scale = (
+                        float(self.cfg_training.WEIGHT_SCALE) * current_w2
+                    )
 
                 # 1. Rollout sampling across all N workers
                 for _ in range(horizon_steps):
@@ -681,10 +732,11 @@ class PPO2:
                 friction_str = (
                     f"Friction: {current_comm * 10000:.1f}/{current_slip * 10000:.1f}bps"
                 )
+                w2_str = f"W2: {current_w2:.4f}"
 
                 print(
                     f"[Iter #{iteration:04d}] Steps: {total_steps:07d} | FPS: {fps:6.1f} | "
-                    f"{upd_str} | {friction_str} | "
+                    f"{upd_str} | {friction_str} | {w2_str} | "
                     f"PiLoss: {metrics['policy_loss']:+.4f} | ValueLoss: {metrics['value_loss']:.4f} | "
                     f"Entropy: {metrics['entropy']:+.4f} | KL: {metrics['approx_kl']:.5f} | "
                     f"ClipFrac: {metrics['clipfrac']:.3f} | ExplainedVariance: {metrics['explained_variance']:+.3f} | "

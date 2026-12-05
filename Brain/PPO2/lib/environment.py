@@ -70,6 +70,16 @@ class State_time_step(BasicState):
         self.commission_perc = float(commission_perc)
         self.default_slippage = float(default_slippage)
 
+    def set_downside_ratio(self, w2_downside_ratio: float):
+        """
+        Dynamically updates downside risk penalty ratio w2 for curriculum annealing.
+        """
+        val = float(w2_downside_ratio)
+        assert np.isfinite(val) and val >= 0.0, (
+            f"w2_downside_ratio must be finite and >= 0.0, got {w2_downside_ratio}"
+        )
+        self.weights["w2_downside_ratio"] = val
+
     def getStateShape(self):
         return self.bars_count, len(self.info_list) + 1
 
@@ -323,6 +333,12 @@ class BaseTradingEnv(gym.Env, ABC):
             self._state.commission_perc = float(commission_perc)
             self._state.default_slippage = float(default_slippage)
 
+    def set_downside_ratio(self, w2_downside_ratio: float):
+        """
+        Forwards dynamic downside risk ratio update to underlying state.
+        """
+        self._state.set_downside_ratio(w2_downside_ratio)
+
 
 class TrainingEnv(BaseTradingEnv):
     """
@@ -449,6 +465,9 @@ def _subproc_worker(remote, parent_remote, env_fn):
                 commission_perc, default_slippage = data
                 env.set_friction(commission_perc, default_slippage)
                 remote.send(True)
+            elif cmd == "set_downside_ratio":
+                env.set_downside_ratio(float(data))
+                remote.send(True)
             elif cmd == "close":
                 remote.close()
                 break
@@ -561,6 +580,24 @@ class SubprocVecEnv:
         for res in results:
             if isinstance(res, tuple) and len(res) == 2 and res[0] == "error":
                 raise RuntimeError(f"Error setting friction in env worker: {res[1]}")
+        return results
+
+    def set_downside_ratio(self, w2_downside_ratio: float):
+        """
+        Broadcasts dynamic downside risk penalty ratio w2 to all worker processes.
+        """
+        val = float(w2_downside_ratio)
+        assert np.isfinite(val) and val >= 0.0, (
+            f"w2_downside_ratio must be finite and >= 0.0, got {w2_downside_ratio}"
+        )
+        for remote in self.remotes:
+            remote.send(("set_downside_ratio", val))
+        results = [remote.recv() for remote in self.remotes]
+        for res in results:
+            if isinstance(res, tuple) and len(res) == 2 and res[0] == "error":
+                raise RuntimeError(
+                    f"Error setting downside ratio in env worker: {res[1]}"
+                )
         return results
 
     def close(self):
