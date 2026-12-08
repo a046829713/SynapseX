@@ -376,10 +376,14 @@ class MambaContinuousActorCritic(nn.Module):
             else max(32, hidden_size // 8)
         )
         if self.portfolio_dim > 0:
+            # Omit LayerNorm here: LayerNorm on Linear(1, p_emb_dim) cancels positive
+            # scalar position magnitude (scale-invariance collapse into a binary step).
+            # Keep orthogonal init_ and use bounded Tanh so portfolio_feat stays in (-1, 1)
+            # and weight growth cannot inflate shared trunk_norm variance to attenuate
+            # market features. (If PORTFOLIO_DIM > 1 later, pre-scale inputs to O(1).)
             self.portfolio_encoder = nn.Sequential(
                 init_(nn.Linear(self.portfolio_dim, p_emb_dim), std=gain_hid),
-                nn.LayerNorm(p_emb_dim),
-                nn.SiLU(),
+                nn.Tanh(),
             )
             trunk_dim = hidden_size * 3 + p_emb_dim
         else:
