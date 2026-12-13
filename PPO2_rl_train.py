@@ -2,7 +2,7 @@ import os
 import time
 from datetime import datetime
 from collections import deque
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Tuple
 import hydra
 import numpy as np
 import torch
@@ -291,6 +291,38 @@ class PPO2:
         )
         print(f"--Optimizer--: AdamW created (lr={lr}, weight_decay={weight_decay})")
 
+    @staticmethod
+    def compute_rollout_adv_stats(
+        advantages: Optional[torch.Tensor],
+        std_floor: float,
+    ) -> Tuple[float, float, float, bool]:
+        """
+        Computes rollout-level advantage normalization statistics
+        (mean, raw_std, effective_denom, floor_active) with a strict positive std floor.
+        Prevents division-by-near-zero gradient blow-up in sparse/deadzone rollouts
+        while preserving exact rollout zero-mean / unit-std scaling when raw_std >= std_floor.
+        """
+        floor_val = float(std_floor)
+        assert np.isfinite(floor_val) and floor_val > 0.0, (
+            f"adv_norm_std_floor must be finite and > 0.0, got {std_floor}"
+        )
+        if advantages is None or advantages.numel() == 0:
+            return 0.0, 0.0, floor_val, True
+
+        adv_f32 = advantages.detach().float()
+        adv_mean = float(adv_f32.mean().item())
+        adv_std = (
+            float(adv_f32.std(unbiased=False).item())
+            if adv_f32.numel() > 1
+            else 0.0
+        )
+        assert np.isfinite(adv_mean) and np.isfinite(adv_std), (
+            f"Non-finite rollout advantage statistics: mean={adv_mean}, std={adv_std}"
+        )
+        eff_denom = max(adv_std, floor_val)
+        floor_active = bool(adv_std < floor_val)
+        return adv_mean, adv_std, eff_denom, floor_active
+
     def update_ppo(
         self,
         ppo_epochs: int = 4,
@@ -300,6 +332,7 @@ class PPO2:
         ent_coef: float = 0.01,
         max_grad_norm: float = 0.5,
         target_kl: Optional[float] = None,
+        adv_norm_std_floor: float = 0.5,
     ):
         policy_losses = []
         value_losses = []
@@ -317,6 +350,15 @@ class PPO2:
         kl_early_stop = False
         num_batches_per_epoch = max(1, len(self.buffer) // batch_size) if len(self.buffer) > 0 else 1
         total_expected_updates = ppo_epochs * num_batches_per_epoch
+
+        (
+            rollout_adv_mean,
+            rollout_adv_std,
+            adv_norm_denom,
+            adv_floor_active,
+        ) = self.compute_rollout_adv_stats(
+            self.buffer.advantages, adv_norm_std_floor
+        )
 
         for _ in range(ppo_epochs):
             if kl_early_stop:
@@ -367,10 +409,9 @@ class PPO2:
                 clipfracs.append(clipfrac)
                 expl_vars.append(expl_var)
 
-                # Mini-batch Advantage Normalization (OpenAI Baselines / CleanRL Detail #7)
-                mb_advantages = (advantages_b - advantages_b.mean()) / (
-                    advantages_b.std() + 1e-8
-                )
+                # Rollout-level Advantage Normalization with std floor to prevent
+                # deadzone-collapse gradient blow-up and inter-minibatch scale distortion
+                mb_advantages = (advantages_b - rollout_adv_mean) / adv_norm_denom
 
                 # Clipped surrogate objective
                 surr1 = ratio * mb_advantages
@@ -447,6 +488,9 @@ class PPO2:
             "n_updates": n_updates,
             "total_updates": total_expected_updates,
             "kl_early_stop": kl_early_stop,
+            "adv_std": rollout_adv_std,
+            "adv_denom": adv_norm_denom,
+            "adv_floor_active": adv_floor_active,
         }
 
     def checkgrad(self, model: nn.Module):
@@ -466,6 +510,10 @@ class PPO2:
         vf_coef = self.cfg_training.VF_COEF
         ent_coef = self.cfg_training.ENT_COEF
         max_grad_norm = self.cfg_training.MAX_GRAD_NORM
+        adv_norm_std_floor = float(self.cfg_training.ADV_NORM_STD_FLOOR)
+        assert np.isfinite(adv_norm_std_floor) and adv_norm_std_floor > 0.0, (
+            f"ADV_NORM_STD_FLOOR must be finite and > 0.0, got {adv_norm_std_floor}"
+        )
         checkpoint_every = self.cfg_training.CHECKPOINT_EVERY_ITER
 
         initial_symbols = [self.symbol_queue.get_next() for _ in range(num_workers)]
@@ -526,6 +574,7 @@ class PPO2:
             f"Workers: {num_workers} | Horizon/Worker: {horizon_steps} | "
             f"Total Rollout Steps: {total_rollout_steps} | Batch Size: {batch_size} | "
             f"PPO Epochs: {ppo_epochs} | Device: {self.device} | "
+            f"AdvStdFloor: {adv_norm_std_floor:.2f} | "
             f"Initial Comm: {current_comm * 10000:.1f}bps | "
             f"Initial Slip: {current_slip * 10000:.1f}bps | "
             f"Initial W2: {current_w2:.4f}"
@@ -680,6 +729,7 @@ class PPO2:
                     ent_coef=ent_coef,
                     max_grad_norm=max_grad_norm,
                     target_kl=target_kl,
+                    adv_norm_std_floor=adv_norm_std_floor,
                 )
 
                 self.buffer.clear()
@@ -722,6 +772,9 @@ class PPO2:
                 comm_str = f"Comm: {current_comm * 10000:.1f}bps"
                 slip_str = f"Slip: {current_slip * 10000:.1f}bps"
                 w2_str = f"W2: {current_w2:.4f}"
+                adv_std_str = f"AdvStd: {metrics['adv_std']:.4f}"
+                if metrics["adv_floor_active"]:
+                    adv_std_str += f" [Floor {metrics['adv_denom']:.2f}]"
 
                 print(
                     f"[Iter #{iteration:04d}] Steps: {total_steps:07d} | FPS: {fps:6.1f} | "
@@ -729,6 +782,7 @@ class PPO2:
                     f"PiLoss: {metrics['policy_loss']:+.4f} | ValueLoss: {metrics['value_loss']:.4f} | "
                     f"Entropy: {metrics['entropy']:+.4f} | KL: {metrics['approx_kl']:.5f} | "
                     f"ClipFrac: {metrics['clipfrac']:.3f} | ExplainedVariance: {metrics['explained_variance']:+.3f} | "
+                    f"{adv_std_str} | "
                     f"Std: {metrics['policy_std']:.3f} | MeanAct: {metrics['mean_action']:.3f} | "
                     f"MeanMu: {metrics['mean_mu']:+.3f} | GradNorm: {metrics['grad_norm']:.3f} | "
                     f"GN[total/actor/critic/backbone]: {metrics['grad_norm_total']:.3f}/"
