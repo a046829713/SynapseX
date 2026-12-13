@@ -154,6 +154,25 @@ class PPO2:
             if getattr(self.cfg_training, "ENABLE_DOWNSIDE_ANNEALING", False)
             else None
         )
+        if getattr(self.cfg_training, "ENABLE_LR_ANNEALING", False):
+            lr_start = float(self.cfg_training.LR_START)
+            lr_target = float(self.cfg_training.LR_TARGET)
+            assert np.isfinite(lr_start) and lr_start > 0.0, (
+                f"[lr] LR_START must be finite and > 0.0, got {self.cfg_training.LR_START}"
+            )
+            assert np.isfinite(lr_target) and lr_target > 0.0, (
+                f"[lr] LR_TARGET must be finite and > 0.0, got {self.cfg_training.LR_TARGET}"
+            )
+            self.lr_annealer: Optional[ScalarAnnealer] = ScalarAnnealer(
+                start_value=lr_start,
+                target_value=lr_target,
+                start_iter=int(self.cfg_training.LR_ANNEAL_START_ITER),
+                end_iter=int(self.cfg_training.LR_ANNEAL_END_ITER),
+                schedule=str(self.cfg_training.LR_SCHEDULE),
+                name="lr",
+            )
+        else:
+            self.lr_annealer = None
 
     def _prepare_device(self):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -284,12 +303,30 @@ class PPO2:
         )
 
     def _prepare_optimizer(self):
-        lr = self.cfg_training.LEARNING_RATE
+        lr = (
+            self.lr_annealer.compute(0)
+            if self.lr_annealer is not None
+            else float(self.cfg_training.LEARNING_RATE)
+        )
+        assert np.isfinite(lr) and lr > 0.0, (
+            f"Initial learning rate must be finite and > 0.0, got {lr}"
+        )
         weight_decay = self.cfg_training.WEIGHT_DECAY
         self.optimizer = build_optimizer(
             self.agent.model, lr=lr, weight_decay=weight_decay
         )
-        print(f"--Optimizer--: AdamW created (lr={lr}, weight_decay={weight_decay})")
+        print(f"--Optimizer--: AdamW created (lr={lr:.2e}, weight_decay={weight_decay})")
+
+    def _set_optimizer_lr(self, lr: float):
+        """
+        Synchronously updates the global learning rate across all optimizer param groups.
+        """
+        val = float(lr)
+        assert np.isfinite(val) and val > 0.0, (
+            f"optimizer lr must be finite and > 0.0, got {lr}"
+        )
+        for param_group in self.optimizer.param_groups:
+            param_group["lr"] = val
 
     @staticmethod
     def compute_rollout_adv_stats(
@@ -544,6 +581,14 @@ class PPO2:
         recent_episode_downside_pen = []
 
         total_rollout_steps = num_workers * horizon_steps
+        current_lr = (
+            self.lr_annealer.compute(iteration)
+            if self.lr_annealer is not None
+            else float(self.cfg_training.LEARNING_RATE)
+        )
+        self._set_optimizer_lr(current_lr)
+        last_lr = current_lr
+
         current_comm = (
             self.commission_annealer.compute(iteration)
             if self.commission_annealer is not None
@@ -575,6 +620,7 @@ class PPO2:
             f"Total Rollout Steps: {total_rollout_steps} | Batch Size: {batch_size} | "
             f"PPO Epochs: {ppo_epochs} | Device: {self.device} | "
             f"AdvStdFloor: {adv_norm_std_floor:.2f} | "
+            f"Initial LR: {current_lr:.2e} | "
             f"Initial Comm: {current_comm * 10000:.1f}bps | "
             f"Initial Slip: {current_slip * 10000:.1f}bps | "
             f"Initial W2: {current_w2:.4f}"
@@ -582,6 +628,12 @@ class PPO2:
 
         try:
             while True:
+                if self.lr_annealer is not None:
+                    current_lr = self.lr_annealer.compute(iteration)
+                    if current_lr != last_lr:
+                        self._set_optimizer_lr(current_lr)
+                        last_lr = current_lr
+
                 if self.commission_annealer is not None:
                     current_comm = self.commission_annealer.compute(iteration)
                     if current_comm != last_comm:
@@ -769,6 +821,7 @@ class PPO2:
                 if metrics["kl_early_stop"]:
                     upd_str += " [KL Stop]"
 
+                lr_str = f"LR: {current_lr:.2e}"
                 comm_str = f"Comm: {current_comm * 10000:.1f}bps"
                 slip_str = f"Slip: {current_slip * 10000:.1f}bps"
                 w2_str = f"W2: {current_w2:.4f}"
@@ -778,7 +831,7 @@ class PPO2:
 
                 print(
                     f"[Iter #{iteration:04d}] Steps: {total_steps:07d} | FPS: {fps:6.1f} | "
-                    f"{upd_str} | {comm_str} | {slip_str} | {w2_str} | "
+                    f"{upd_str} | {lr_str} | {comm_str} | {slip_str} | {w2_str} | "
                     f"PiLoss: {metrics['policy_loss']:+.4f} | ValueLoss: {metrics['value_loss']:.4f} | "
                     f"Entropy: {metrics['entropy']:+.4f} | KL: {metrics['approx_kl']:.5f} | "
                     f"ClipFrac: {metrics['clipfrac']:.3f} | ExplainedVariance: {metrics['explained_variance']:+.3f} | "
