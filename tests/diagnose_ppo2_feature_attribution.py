@@ -4,7 +4,7 @@ Offline PPO2 input feature attribution & policy behavior diagnostic tool.
 Spec: spec/feature/ppo2_feature_attribution_diagnostics.md
 
 Analyses (100% read-only w.r.t. the checkpoint on disk, no argparse):
-  A1  Four-metric feature attribution for states (13 market + 1 portfolio):
+  A1  Four-metric feature attribution for states (13 market + portfolio_dim portfolio):
         - Raw Gradient Saliency       : mean(|dY / dx_i|)
         - Scale-Normalized Saliency   : std(x_i) * mean(|dY / dx_i|)
         - Input x Gradient            : mean(|x_i * dY / dx_i|)
@@ -99,6 +99,8 @@ def get_state_feature_names(portfolio_dim: int) -> List[str]:
         return market_names
     if portfolio_dim == 1:
         return market_names + ["position"]
+    if portfolio_dim == 3:
+        return market_names + ["position", "unrealized_pnl_z", "trailing_dd_z"]
     return market_names + ["position"] + [f"portfolio_{i}" for i in range(1, portfolio_dim)]
 
 
@@ -127,7 +129,7 @@ def load_model_from_checkpoint(
     else:
         raise ValueError(f"Unrecognized checkpoint format at {full_ckpt_path}")
 
-    portfolio_dim = int(getattr(cfg, "PORTFOLIO_DIM", 1))
+    portfolio_dim = int(getattr(cfg, "PORTFOLIO_DIM", 3))
     d_model = len(BasicState.MARKET_FEATURES) + portfolio_dim
     bars_count = int(cfg.BARS_COUNT)
 
@@ -267,6 +269,10 @@ def sample_observation_windows(
         w2_downside_ratio=float(cfg.W2_DOWNSIDE_RATIO),
         downside_clip_sigma=float(cfg.DOWNSIDE_CLIP_SIGMA),
         weight_scale=float(cfg.WEIGHT_SCALE),
+        w3_dd_ratio=float(getattr(cfg, "W3_DD_RATIO", 0.0)),
+        w4_profit_run_ratio=float(getattr(cfg, "W4_PROFIT_RUN_RATIO", 0.0)),
+        portfolio_pnl_sigma_scale=float(getattr(cfg, "PORTFOLIO_PNL_SIGMA_SCALE", 4.0)),
+        portfolio_dd_sigma_scale=float(getattr(cfg, "PORTFOLIO_DD_SIGMA_SCALE", 4.0)),
     )
 
     states_list: List[np.ndarray] = []
@@ -326,13 +332,29 @@ def sample_observation_windows(
         chosen_offsets = rng.choice(valid_offsets, size=k_draw, replace=False)
 
         for idx_k, off in enumerate(chosen_offsets):
-            state_encoder.reset(prices, int(off))
+            off_int = int(off)
+            state_encoder.reset(prices, off_int)
             if pos_mode == "binary":
                 state_encoder.position = float(idx_k % 2)
             elif pos_mode == "uniform":
                 state_encoder.position = float(rng.uniform(0.0, 1.0))
             else:
                 state_encoder.position = 0.0
+
+            if state_encoder.position > 0.0:
+                # Synthesize strictly causal holding history over [entry_idx, off_int - 1]
+                # so unrealized_pnl_z and trailing_dd_z have realistic variance on open probes.
+                max_hold = min(48, off_int)
+                hold_bars = int(rng.integers(1, max(2, max_hold + 1)))
+                entry_idx = off_int - hold_bars
+                entry_open = max(float(prices.open[entry_idx]), 1e-8)
+                hist_closes = np.maximum(
+                    np.asarray(prices.close[entry_idx:off_int], dtype=np.float64),
+                    1e-8,
+                )
+                state_encoder.avg_entry_price = entry_open
+                state_encoder.peak_close_price = max(entry_open, float(np.max(hist_closes)))
+
             obs = state_encoder.encode()
             states_list.append(obs["states"])
 

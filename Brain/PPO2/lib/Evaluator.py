@@ -6,7 +6,11 @@ import pandas as pd
 import torch
 from Brain.Common.DataFeature import Prices
 from Brain.PPO2.lib.Agent import PPO2Agent
-from Brain.PPO2.lib.environment import State_time_step
+from Brain.PPO2.lib.environment import (
+    DEFAULT_PORTFOLIO_DD_SIGMA_SCALE,
+    DEFAULT_PORTFOLIO_PNL_SIGMA_SCALE,
+    State_time_step,
+)
 
 
 class _SymbolEvalSlot:
@@ -97,13 +101,17 @@ class PPO2Evaluator:
         commission_perc: float = 0.00045,
         default_slippage: float = 0.00025,
         w1_step_return: float = 1.0,
-        w2_downside_ratio: float = 0.10,
+        w2_downside_ratio: float = 0.008,
         downside_clip_sigma: float = 5.0,
         weight_scale: float = 100.0,
         episode_steps: int = 500,
         test_start_date: Optional[str] = None,
         test_end_date: Optional[str] = None,
         eval_batch_size: int = 64,
+        w3_dd_ratio: float = 0.15,
+        w4_profit_run_ratio: float = 0.15,
+        portfolio_pnl_sigma_scale: float = DEFAULT_PORTFOLIO_PNL_SIGMA_SCALE,
+        portfolio_dd_sigma_scale: float = DEFAULT_PORTFOLIO_DD_SIGMA_SCALE,
     ):
         self.agent = agent
         self.bars_count = bars_count
@@ -114,8 +122,12 @@ class PPO2Evaluator:
         self.default_slippage = default_slippage
         self.w1_step_return = w1_step_return
         self.w2_downside_ratio = float(w2_downside_ratio)
+        self.w3_dd_ratio = float(w3_dd_ratio)
+        self.w4_profit_run_ratio = float(w4_profit_run_ratio)
         self.downside_clip_sigma = float(downside_clip_sigma)
         self.weight_scale = float(weight_scale)
+        self.portfolio_pnl_sigma_scale = float(portfolio_pnl_sigma_scale)
+        self.portfolio_dd_sigma_scale = float(portfolio_dd_sigma_scale)
         self.episode_steps = episode_steps
         self.test_start_date = test_start_date
         self.test_end_date = test_end_date
@@ -138,6 +150,10 @@ class PPO2Evaluator:
             w2_downside_ratio=self.w2_downside_ratio,
             downside_clip_sigma=self.downside_clip_sigma,
             weight_scale=self.weight_scale,
+            w3_dd_ratio=self.w3_dd_ratio,
+            w4_profit_run_ratio=self.w4_profit_run_ratio,
+            portfolio_pnl_sigma_scale=self.portfolio_pnl_sigma_scale,
+            portfolio_dd_sigma_scale=self.portfolio_dd_sigma_scale,
         )
 
     def evaluate_batch_step(
@@ -187,8 +203,12 @@ class PPO2Evaluator:
             prev_pos = np.clip(
                 np.asarray(prev_positions, dtype=np.float64).reshape(-1), 0.0, 1.0
             )
-        elif states_all.shape[-1] >= 1:
-            prev_pos = np.clip(states_all[:, -1, -1].astype(np.float64), 0.0, 1.0)
+        elif getattr(self.agent.model, "portfolio_dim", 0) > 0:
+            pos_col = -int(self.agent.model.portfolio_dim)
+            assert abs(pos_col) <= states_all.shape[-1], (
+                f"portfolio_dim ({abs(pos_col)}) exceeds state feature dim ({states_all.shape[-1]})"
+            )
+            prev_pos = np.clip(states_all[:, -1, pos_col].astype(np.float64), 0.0, 1.0)
         else:
             prev_pos = np.zeros(n_items, dtype=np.float64)
 

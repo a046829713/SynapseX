@@ -1,15 +1,33 @@
 from dataclasses import dataclass
-from typing import Optional, Dict, Any, Tuple
+from typing import Optional, Dict, Any, Tuple, Union
 import numpy as np
 import pandas as pd
 from Brain.Common.DataFeature import OriginalDataFeature, Prices
 from Brain.Common.env_components import BasicState
+from Brain.PPO2.lib.environment import (
+    DEFAULT_PORTFOLIO_DD_SIGMA_SCALE,
+    DEFAULT_PORTFOLIO_PNL_SIGMA_SCALE,
+    PORTFOLIO_FEATURE_DIM,
+    compute_causal_sigma,
+    encode_portfolio_features,
+)
+
+
+def _safe_nonneg_price(val: Any) -> float:
+    if val is None:
+        return 0.0
+    fval = float(val)
+    if not np.isfinite(fval) or fval < 0.0:
+        return 0.0
+    return fval
 
 
 @dataclass
 class PortfolioState:
-    """Dataclass representing portfolio position for a symbol."""
+    """Dataclass representing 3D causal portfolio state for a symbol."""
     position: float = 0.0
+    avg_entry_price: float = 0.0
+    peak_close_price: float = 0.0
 
 
 class PPO2DataAdapter:
@@ -20,32 +38,65 @@ class PPO2DataAdapter:
 
     @staticmethod
     def resolve_portfolio_state(
-        symbol: str, portfolio_state: Optional[Dict[str, Any]]
+        symbol: str,
+        portfolio_state: Optional[Union[PortfolioState, Dict[str, Any]]],
     ) -> PortfolioState:
         """
-        Resolves position for a given symbol from portfolio_state dictionary.
+        Resolves 3D portfolio state (position, avg_entry_price, peak_close_price)
+        for a given symbol from PortfolioState, dict (supporting Binance alias
+        'entryPrice'), tuple/list (len 1..3), or scalar float.
         """
         if not portfolio_state:
-            return PortfolioState(0.0)
+            return PortfolioState(0.0, 0.0, 0.0)
 
         entry = None
-        if symbol in portfolio_state:
-            entry = portfolio_state[symbol]
-        elif "position" in portfolio_state:
+        if isinstance(portfolio_state, PortfolioState):
             entry = portfolio_state
+        elif isinstance(portfolio_state, dict):
+            if symbol in portfolio_state:
+                entry = portfolio_state[symbol]
+            elif "position" in portfolio_state:
+                entry = portfolio_state
 
         if entry is None:
-            return PortfolioState(0.0)
+            return PortfolioState(0.0, 0.0, 0.0)
+        if isinstance(entry, PortfolioState):
+            pos = float(np.clip(float(entry.position), 0.0, 1.0))
+            if pos <= 0.0:
+                return PortfolioState(0.0, 0.0, 0.0)
+            return PortfolioState(
+                position=pos,
+                avg_entry_price=_safe_nonneg_price(entry.avg_entry_price),
+                peak_close_price=_safe_nonneg_price(entry.peak_close_price),
+            )
         if isinstance(entry, dict):
             pos = float(np.clip(float(entry.get("position", 0.0)), 0.0, 1.0))
-            return PortfolioState(pos)
+            if pos <= 0.0:
+                return PortfolioState(0.0, 0.0, 0.0)
+            avg_entry_raw = entry.get("avg_entry_price")
+            if avg_entry_raw is None:
+                avg_entry_raw = entry.get("entryPrice", 0.0)
+            peak_raw = entry.get("peak_close_price", 0.0)
+            return PortfolioState(
+                position=pos,
+                avg_entry_price=_safe_nonneg_price(avg_entry_raw),
+                peak_close_price=_safe_nonneg_price(peak_raw),
+            )
         if isinstance(entry, (tuple, list)):
             pos = float(np.clip(float(entry[0]) if len(entry) > 0 else 0.0, 0.0, 1.0))
-            return PortfolioState(pos)
+            if pos <= 0.0:
+                return PortfolioState(0.0, 0.0, 0.0)
+            avg_entry = _safe_nonneg_price(entry[1]) if len(entry) > 1 else 0.0
+            peak_close = _safe_nonneg_price(entry[2]) if len(entry) > 2 else 0.0
+            return PortfolioState(
+                position=pos,
+                avg_entry_price=avg_entry,
+                peak_close_price=peak_close,
+            )
         if isinstance(entry, (int, float, np.floating, np.integer)):
             pos = float(np.clip(float(entry), 0.0, 1.0))
-            return PortfolioState(pos)
-        return PortfolioState(0.0)
+            return PortfolioState(position=pos, avg_entry_price=0.0, peak_close_price=0.0)
+        return PortfolioState(0.0, 0.0, 0.0)
 
     @staticmethod
     def process_df_to_prices(
@@ -172,19 +223,34 @@ class PPO2DataAdapter:
         prices: Prices,
         bars_count: int,
         position: float = 0.0,
-        portfolio_state: Optional[Dict[str, Any]] = None,
+        portfolio_state: Optional[Union[PortfolioState, Dict[str, Any]]] = None,
         current_position: Optional[float] = None,
+        avg_entry_price: float = 0.0,
+        peak_close_price: float = 0.0,
+        pnl_sigma_scale: float = DEFAULT_PORTFOLIO_PNL_SIGMA_SCALE,
+        dd_sigma_scale: float = DEFAULT_PORTFOLIO_DD_SIGMA_SCALE,
     ) -> Dict[str, np.ndarray]:
         """
         Extracts the latest observation window of length bars_count for formal live mode,
-        matching State_time_step.encode() bit-for-bit across market and portfolio features.
+        matching State_time_step.encode() bit-for-bit across 13 market + 3 portfolio features.
         """
-        if portfolio_state is not None:
-            position = float(portfolio_state.get("position", position))
-        elif current_position is not None:
-            position = float(current_position)
-
-        pos = float(np.clip(position, 0.0, 1.0))
+        if isinstance(portfolio_state, PortfolioState):
+            pos = float(portfolio_state.position)
+            entry_price = _safe_nonneg_price(portfolio_state.avg_entry_price)
+            peak_price = _safe_nonneg_price(portfolio_state.peak_close_price)
+        elif isinstance(portfolio_state, dict):
+            pos = float(portfolio_state.get("position", position))
+            avg_entry_raw = portfolio_state.get("avg_entry_price")
+            if avg_entry_raw is None:
+                avg_entry_raw = portfolio_state.get("entryPrice", avg_entry_price)
+            entry_price = _safe_nonneg_price(avg_entry_raw)
+            peak_price = _safe_nonneg_price(
+                portfolio_state.get("peak_close_price", peak_close_price)
+            )
+        else:
+            pos = float(current_position) if current_position is not None else float(position)
+            entry_price = _safe_nonneg_price(avg_entry_price)
+            peak_price = _safe_nonneg_price(peak_close_price)
 
         n_bars = len(prices.close)
         if n_bars < bars_count:
@@ -197,11 +263,30 @@ class PPO2DataAdapter:
 
         info_list = list(BasicState.MARKET_FEATURES)
 
-        data_res = np.zeros(shape=(bars_count, len(info_list) + 1), dtype=np.float32)
+        data_res = np.zeros(
+            shape=(bars_count, len(info_list) + PORTFOLIO_FEATURE_DIM),
+            dtype=np.float32,
+        )
 
         for idx, field in enumerate(info_list):
             data_res[:, idx] = getattr(prices, field)[start:end]
 
-        data_res[:, len(info_list)] = pos
+        window_closes = prices.close[start:end]
+        prev_close = float(window_closes[-1])
+        sigma_prev = compute_causal_sigma(window_closes)
+        pos_enc, pnl_z, dd_z = encode_portfolio_features(
+            position=pos,
+            prev_close=prev_close,
+            avg_entry_price=entry_price,
+            peak_close_price=peak_price,
+            sigma_prev=sigma_prev,
+            pnl_sigma_scale=pnl_sigma_scale,
+            dd_sigma_scale=dd_sigma_scale,
+        )
+
+        p_start = len(info_list)
+        data_res[:, p_start] = pos_enc
+        data_res[:, p_start + 1] = pnl_z
+        data_res[:, p_start + 2] = dd_z
 
         return {"states": data_res}

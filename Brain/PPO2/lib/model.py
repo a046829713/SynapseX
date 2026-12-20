@@ -294,8 +294,9 @@ class MambaContinuousActorCritic(nn.Module):
       - Decoupled Market & Portfolio Streams:
           * Market stream (first d_model - portfolio_dim features) consists of causal,
             volatility-normalized, soft-clipped stationary features exclusively projected into Mamba2.
-          * Portfolio stream (last portfolio_dim features: position) bypasses Mamba2 completely
-            and enters only via late-fusion portfolio_encoder to prevent constant-position DC bias.
+          * Portfolio stream (last portfolio_dim features: [position, unrealized_pnl_z, trailing_dd_z])
+            bypasses Mamba2 completely and enters only via late-fusion portfolio_encoder to prevent
+            constant-portfolio DC bias.
       - Direct Input Projection: Linear market_embedding(market_dim, hidden_size) + Linear/GELU feature_embedding (no Time2Vec / gate fusion).
       - Temporal Backbone: MixerModel (Mamba / Mamba2 SSM, deterministic without dropout).
       - Multi-Horizon Temporal Pooling + Late Portfolio Skip Connection:
@@ -316,7 +317,7 @@ class MambaContinuousActorCritic(nn.Module):
         hidden_size: int = 96,
         nlayers: int = 2,
         init_log_std: float = 0.0,
-        portfolio_dim: int = 1,
+        portfolio_dim: int = 3,
         ssm_cfg: Optional[dict] = None,
         moe_cfg: Optional[dict] = None,
         d_intermediate: Optional[int] = None,

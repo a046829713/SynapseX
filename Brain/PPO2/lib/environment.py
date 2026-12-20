@@ -1,5 +1,5 @@
 import multiprocessing as mp
-from typing import Optional, List, Dict, Callable
+from typing import Optional, List, Dict, Callable, Tuple
 import numpy as np
 import gymnasium as gym
 from gymnasium import spaces
@@ -7,6 +7,83 @@ from abc import ABC, abstractmethod
 from Brain.Common.env_components import BasicState
 from Brain.Common.DataFeature import Prices, OriginalDataFeature, VOL_FLOOR, VOL_LONG_SPAN
 
+
+PORTFOLIO_FEATURE_DIM: int = 3
+DEFAULT_PORTFOLIO_PNL_SIGMA_SCALE: float = 4.0
+DEFAULT_PORTFOLIO_DD_SIGMA_SCALE: float = 4.0
+
+
+def compute_causal_ewma_var(
+    closes: np.ndarray,
+    vol_alpha: float = 2.0 / (float(VOL_LONG_SPAN) + 1.0),
+) -> float:
+    """Computes strictly causal EWMA RMS return variance over historical closes."""
+    window_closes = np.maximum(np.asarray(closes, dtype=np.float64), 1e-8)
+    if window_closes.size < 2:
+        return float(VOL_FLOOR * VOL_FLOOR)
+    log_rets = np.log(window_closes[1:] / window_closes[:-1])
+    sq_rets = log_rets * log_rets
+    ewma_var = float(sq_rets[0])
+    one_minus_alpha = 1.0 - float(vol_alpha)
+    alpha = float(vol_alpha)
+    for r_sq in sq_rets[1:]:
+        ewma_var = one_minus_alpha * ewma_var + alpha * float(r_sq)
+    return ewma_var
+
+
+def compute_causal_sigma(
+    closes: np.ndarray,
+    vol_alpha: float = 2.0 / (float(VOL_LONG_SPAN) + 1.0),
+) -> float:
+    """Returns strictly causal ex-ante volatility sigma floored at VOL_FLOOR."""
+    ewma_var = compute_causal_ewma_var(closes, vol_alpha=vol_alpha)
+    return max(float(np.sqrt(max(ewma_var, 0.0))), float(VOL_FLOOR))
+
+
+def encode_portfolio_features(
+    position: float,
+    prev_close: float,
+    avg_entry_price: float,
+    peak_close_price: float,
+    sigma_prev: float,
+    pnl_sigma_scale: float = DEFAULT_PORTFOLIO_PNL_SIGMA_SCALE,
+    dd_sigma_scale: float = DEFAULT_PORTFOLIO_DD_SIGMA_SCALE,
+) -> Tuple[float, float, float]:
+    """
+    Encodes strictly causal, volatility-normalized, O(1)-bounded 3D portfolio state:
+      [position in [0, 1], unrealized_pnl_z in (-1, 1), trailing_dd_z in [0, 1)].
+    """
+    pos = float(np.clip(position, 0.0, 1.0))
+    if pos <= 0.0:
+        return 0.0, 0.0, 0.0
+
+    safe_close = max(float(prev_close), 1e-8)
+    safe_sigma = max(float(sigma_prev), float(VOL_FLOOR))
+    assert np.isfinite(safe_sigma) and safe_sigma > 0.0, (
+        f"Invalid causal sigma_prev: {sigma_prev}"
+    )
+    pnl_scale = float(pnl_sigma_scale)
+    dd_scale = float(dd_sigma_scale)
+    assert np.isfinite(pnl_scale) and pnl_scale > 0.0, (
+        f"pnl_sigma_scale must be finite and > 0.0, got {pnl_sigma_scale}"
+    )
+    assert np.isfinite(dd_scale) and dd_scale > 0.0, (
+        f"dd_sigma_scale must be finite and > 0.0, got {dd_sigma_scale}"
+    )
+
+    if avg_entry_price > 0.0:
+        unrl_log_ret = float(np.log(safe_close / max(float(avg_entry_price), 1e-8)))
+        pnl_z = float(np.tanh(unrl_log_ret / (pnl_scale * safe_sigma)))
+    else:
+        pnl_z = 0.0
+
+    if peak_close_price > 0.0:
+        dd_log = max(0.0, float(np.log(max(float(peak_close_price), 1e-8) / safe_close)))
+        dd_z = float(np.tanh(dd_log / (dd_scale * safe_sigma)))
+    else:
+        dd_z = 0.0
+
+    return pos, pnl_z, dd_z
 
 
 class State_time_step(BasicState):
@@ -23,6 +100,10 @@ class State_time_step(BasicState):
         w2_downside_ratio: float,
         downside_clip_sigma: float,
         weight_scale: float,
+        w3_dd_ratio: float,
+        w4_profit_run_ratio: float,
+        portfolio_pnl_sigma_scale: float,
+        portfolio_dd_sigma_scale: float,
     ):
         super().__init__(
             bars_count=bars_count,
@@ -31,13 +112,39 @@ class State_time_step(BasicState):
             default_slippage=default_slippage,
             N_steps=N_steps,
         )
-        assert float(w2_downside_ratio) >= 0.0, "w2_downside_ratio must be >= 0.0"
-        assert float(downside_clip_sigma) > 0.0, "downside_clip_sigma must be > 0.0"
-        assert float(weight_scale) > 0.0, "weight_scale must be > 0.0"
+        assert np.isfinite(float(w2_downside_ratio)) and float(w2_downside_ratio) >= 0.0, (
+            f"w2_downside_ratio must be finite and >= 0.0, got {w2_downside_ratio}"
+        )
+        assert np.isfinite(float(w3_dd_ratio)) and float(w3_dd_ratio) >= 0.0, (
+            f"w3_dd_ratio must be finite and >= 0.0, got {w3_dd_ratio}"
+        )
+        assert np.isfinite(float(w4_profit_run_ratio)) and float(w4_profit_run_ratio) >= 0.0, (
+            f"w4_profit_run_ratio must be finite and >= 0.0, got {w4_profit_run_ratio}"
+        )
+        assert np.isfinite(float(downside_clip_sigma)) and float(downside_clip_sigma) > 0.0, (
+            f"downside_clip_sigma must be finite and > 0.0, got {downside_clip_sigma}"
+        )
+        assert np.isfinite(float(weight_scale)) and float(weight_scale) > 0.0, (
+            f"weight_scale must be finite and > 0.0, got {weight_scale}"
+        )
+        assert (
+            np.isfinite(float(portfolio_pnl_sigma_scale))
+            and float(portfolio_pnl_sigma_scale) > 0.0
+        ), (
+            f"portfolio_pnl_sigma_scale must be finite and > 0.0, got {portfolio_pnl_sigma_scale}"
+        )
+        assert (
+            np.isfinite(float(portfolio_dd_sigma_scale))
+            and float(portfolio_dd_sigma_scale) > 0.0
+        ), (
+            f"portfolio_dd_sigma_scale must be finite and > 0.0, got {portfolio_dd_sigma_scale}"
+        )
 
         self.deadzone_threshold = deadzone_threshold
         self.rebalance_threshold = rebalance_threshold
         self.downside_clip_sigma = float(downside_clip_sigma)
+        self.portfolio_pnl_sigma_scale = float(portfolio_pnl_sigma_scale)
+        self.portfolio_dd_sigma_scale = float(portfolio_dd_sigma_scale)
         self._vol_alpha = 2.0 / (float(VOL_LONG_SPAN) + 1.0)
         self._ewma_var = float(VOL_FLOOR * VOL_FLOOR)
 
@@ -45,10 +152,15 @@ class State_time_step(BasicState):
             "weight_scale": float(weight_scale),
             "w1_step_return": float(w1_step_return),
             "w2_downside_ratio": float(w2_downside_ratio),
+            "w3_dd_ratio": float(w3_dd_ratio),
+            "w4_profit_run_ratio": float(w4_profit_run_ratio),
         }
 
         # 狀態變數初始化
         self.position = 0.0
+        self.avg_entry_price = 0.0
+        self.peak_close_price = 0.0
+        self.trailing_dd = 0.0
         self.game_steps = 0
         self._prev_close = 0.0
 
@@ -59,6 +171,8 @@ class State_time_step(BasicState):
         self.last_turnover = 0.0
         self.last_traded = False
         self.last_downside_penalty = 0.0
+        self.last_dd_penalty = 0.0
+        self.last_profit_run_bonus = 0.0
         self.cum_log_return = 0.0
         self.equity = 1.0
         self.net_pnl_pct = 0.0
@@ -93,8 +207,28 @@ class State_time_step(BasicState):
         )
         self.weights["w2_downside_ratio"] = val
 
+    def set_dd_ratio(self, w3_dd_ratio: float):
+        """
+        Dynamically updates trailing drawdown penalty ratio w3 for curriculum annealing.
+        """
+        val = float(w3_dd_ratio)
+        assert np.isfinite(val) and val >= 0.0, (
+            f"w3_dd_ratio must be finite and >= 0.0, got {w3_dd_ratio}"
+        )
+        self.weights["w3_dd_ratio"] = val
+
+    def set_profit_run_ratio(self, w4_profit_run_ratio: float):
+        """
+        Dynamically updates profit-run new-high bonus ratio w4 for curriculum annealing.
+        """
+        val = float(w4_profit_run_ratio)
+        assert np.isfinite(val) and val >= 0.0, (
+            f"w4_profit_run_ratio must be finite and >= 0.0, got {w4_profit_run_ratio}"
+        )
+        self.weights["w4_profit_run_ratio"] = val
+
     def getStateShape(self):
-        return self.bars_count, len(self.info_list) + 1
+        return self.bars_count, len(self.info_list) + PORTFOLIO_FEATURE_DIM
 
     def _init_causal_ewma_var(self) -> float:
         """
@@ -103,20 +237,10 @@ class State_time_step(BasicState):
         Uses only self._prices.close[start : self._offset] with zero look-ahead.
         """
         start = max(0, self._offset - self.bars_count)
-        window_closes = np.maximum(
-            np.asarray(self._prices.close[start : self._offset], dtype=np.float64),
-            1e-8,
+        return compute_causal_ewma_var(
+            self._prices.close[start : self._offset],
+            vol_alpha=self._vol_alpha,
         )
-        if window_closes.size < 2:
-            return float(VOL_FLOOR * VOL_FLOOR)
-
-        log_rets = np.log(window_closes[1:] / window_closes[:-1])
-        sq_rets = log_rets * log_rets
-        ewma_var = float(sq_rets[0])
-        one_minus_alpha = 1.0 - self._vol_alpha
-        for r_sq in sq_rets[1:]:
-            ewma_var = one_minus_alpha * ewma_var + self._vol_alpha * float(r_sq)
-        return ewma_var
 
     def _current_sigma_prev(self) -> float:
         """Returns causal ex-ante volatility sigma_{t-1} floored at VOL_FLOOR."""
@@ -127,6 +251,9 @@ class State_time_step(BasicState):
         self._prices = prices
         self._offset = offset
         self.position = 0.0
+        self.avg_entry_price = 0.0
+        self.peak_close_price = 0.0
+        self.trailing_dd = 0.0
         self.game_steps = 0
         self._prev_close = float(self._prices.close[self._offset - 1])
         self._ewma_var = self._init_causal_ewma_var()
@@ -136,6 +263,8 @@ class State_time_step(BasicState):
         self.last_turnover = 0.0
         self.last_traded = False
         self.last_downside_penalty = 0.0
+        self.last_dd_penalty = 0.0
+        self.last_profit_run_bonus = 0.0
         self.cum_log_return = 0.0
         self.equity = 1.0
         self.net_pnl_pct = 0.0
@@ -173,6 +302,75 @@ class State_time_step(BasicState):
             huber_sq = 2.0 * c * z_down - c * c
 
         return float(huber_sq * safe_sigma)
+
+    def calculate_step_dd_penalty(
+        self,
+        target_pos: float,
+        new_dd: float,
+        prev_dd: float,
+        sigma_prev: float,
+    ) -> float:
+        """
+        Quadratic-depth marginal trailing drawdown penalty in linear return units:
+            dd_pen_t = p_t * tanh(dd_t / (K_dd * sigma_{t-1}))^2 * max(0, dd_t - dd_{t-1})
+        Quadratic depth suppresses penalty on mild normal pullbacks (~4x smaller at 1 sigma)
+        while heavily penalizing deep bag-holding drawdowns. Zero on flat exit or new highs.
+        """
+        if self.weights["w3_dd_ratio"] <= 0.0 or target_pos <= 0.0:
+            return 0.0
+        delta_dd_pos = max(0.0, float(new_dd) - float(prev_dd))
+        if delta_dd_pos <= 0.0:
+            return 0.0
+        safe_sigma = max(float(sigma_prev), float(VOL_FLOOR))
+        assert np.isfinite(safe_sigma) and safe_sigma > 0.0, (
+            f"Invalid causal sigma_prev: {sigma_prev}"
+        )
+        dd_depth = float(
+            np.tanh(
+                max(0.0, float(new_dd))
+                / (self.portfolio_dd_sigma_scale * safe_sigma)
+            )
+        )
+        return float(target_pos * (dd_depth * dd_depth) * delta_dd_pos)
+
+    def calculate_step_profit_run_bonus(
+        self,
+        target_pos: float,
+        close_price: float,
+        avg_entry_price: float,
+        prev_peak_close_price: float,
+        sigma_prev: float,
+    ) -> float:
+        """
+        Path-conditional profit-run bonus in linear return units:
+            run_bonus_t = p_t * tanh(unrl_t / (K_pnl * sigma_{t-1})) * max(0, log(C_t / hwm_ref))
+        where hwm_ref = max(avg_entry_price, prev_peak_close_price).
+        Activates ONLY when strictly in profit AND breaking a new closing high.
+        Zero when flat, underwater, or below prior high-water mark (anti-churn & anti-gambling).
+        """
+        if (
+            self.weights["w4_profit_run_ratio"] <= 0.0
+            or target_pos <= 0.0
+            or avg_entry_price <= 0.0
+        ):
+            return 0.0
+        hwm_ref = max(float(avg_entry_price), float(prev_peak_close_price), 1e-8)
+        safe_close = max(float(close_price), 1e-8)
+        if safe_close <= hwm_ref:
+            return 0.0
+        delta_hwm = float(np.log(safe_close / hwm_ref))
+        unrl_log_ret = float(np.log(safe_close / max(float(avg_entry_price), 1e-8)))
+        safe_sigma = max(float(sigma_prev), float(VOL_FLOOR))
+        assert np.isfinite(safe_sigma) and safe_sigma > 0.0, (
+            f"Invalid causal sigma_prev: {sigma_prev}"
+        )
+        pnl_depth = float(
+            np.tanh(
+                max(0.0, unrl_log_ret)
+                / (self.portfolio_pnl_sigma_scale * safe_sigma)
+            )
+        )
+        return float(target_pos * pnl_depth * delta_hwm)
 
     def step(self, action: float):
         """
@@ -236,6 +434,59 @@ class State_time_step(BasicState):
         )
         self.last_downside_penalty = downside_penalty
 
+        # Update weighted average entry price, closing high-water mark, and W3/W4 shaping
+        prev_dd = float(self.trailing_dd)
+        prev_peak = float(self.peak_close_price)
+        if target_pos == 0.0:
+            self.avg_entry_price = 0.0
+            self.peak_close_price = 0.0
+            new_dd = 0.0
+            dd_penalty = 0.0
+            profit_run_bonus = 0.0
+        elif prev_pos == 0.0:
+            self.avg_entry_price = open_price
+            ref_prev_peak = open_price
+            self.peak_close_price = max(open_price, close_price)
+            new_dd = max(0.0, float(np.log(self.peak_close_price / close_price)))
+            dd_penalty = self.calculate_step_dd_penalty(
+                target_pos=target_pos,
+                new_dd=new_dd,
+                prev_dd=0.0,
+                sigma_prev=sigma_prev,
+            )
+            profit_run_bonus = self.calculate_step_profit_run_bonus(
+                target_pos=target_pos,
+                close_price=close_price,
+                avg_entry_price=self.avg_entry_price,
+                prev_peak_close_price=ref_prev_peak,
+                sigma_prev=sigma_prev,
+            )
+        else:
+            if target_pos > prev_pos:
+                added_size = target_pos - prev_pos
+                self.avg_entry_price = (
+                    prev_pos * self.avg_entry_price + added_size * open_price
+                ) / target_pos
+            self.peak_close_price = max(prev_peak, close_price)
+            new_dd = max(0.0, float(np.log(self.peak_close_price / close_price)))
+            dd_penalty = self.calculate_step_dd_penalty(
+                target_pos=target_pos,
+                new_dd=new_dd,
+                prev_dd=prev_dd,
+                sigma_prev=sigma_prev,
+            )
+            profit_run_bonus = self.calculate_step_profit_run_bonus(
+                target_pos=target_pos,
+                close_price=close_price,
+                avg_entry_price=self.avg_entry_price,
+                prev_peak_close_price=prev_peak,
+                sigma_prev=sigma_prev,
+            )
+
+        self.trailing_dd = new_dd
+        self.last_dd_penalty = dd_penalty
+        self.last_profit_run_bonus = profit_run_bonus
+
         # Advance causal EWMA variance state with current bar close-to-close return for step t+1
         bar_cc_log_ret = float(np.log(close_price / safe_prev_close))
         self._ewma_var = (
@@ -244,10 +495,12 @@ class State_time_step(BasicState):
         )
         self._prev_close = close_price
 
-        # Risk-adjusted single-step net portfolio reward
+        # Risk-adjusted bidirectional single-step net portfolio reward
         reward = float(
             self.weights["weight_scale"] * self.weights["w1_step_return"] * current_p_return
             - self.weights["weight_scale"] * self.weights["w2_downside_ratio"] * downside_penalty
+            - self.weights["weight_scale"] * self.weights["w3_dd_ratio"] * dd_penalty
+            + self.weights["weight_scale"] * self.weights["w4_profit_run_ratio"] * profit_run_bonus
         )
 
         # Advance time offset and check termination/truncation
@@ -260,7 +513,7 @@ class State_time_step(BasicState):
 
     def encode(self):
         """
-        Encodes observation dict {"states": data_res} (13 market + 1 position = 14 dims)
+        Encodes observation dict {"states": data_res} (13 market + 3 portfolio = 16 dims)
         using vectorized NumPy slicing without look-ahead bias.
         """
         data_res = np.zeros(shape=self.getStateShape(), dtype=np.float32)
@@ -271,7 +524,19 @@ class State_time_step(BasicState):
         for idx, field in enumerate(self.info_list):
             data_res[:, idx] = getattr(self._prices, field)[start:end]
 
-        data_res[:, len(self.info_list)] = self.position
+        pos, pnl_z, dd_z = encode_portfolio_features(
+            position=self.position,
+            prev_close=self._prev_close,
+            avg_entry_price=self.avg_entry_price,
+            peak_close_price=self.peak_close_price,
+            sigma_prev=self._current_sigma_prev(),
+            pnl_sigma_scale=self.portfolio_pnl_sigma_scale,
+            dd_sigma_scale=self.portfolio_dd_sigma_scale,
+        )
+        p_start = len(self.info_list)
+        data_res[:, p_start] = pos
+        data_res[:, p_start + 1] = pnl_z
+        data_res[:, p_start + 2] = dd_z
 
         return {"states": data_res}
 
@@ -322,6 +587,9 @@ class BaseTradingEnv(gym.Env, ABC):
             "turnover": float(self._state.last_turnover),
             "traded": bool(self._state.last_traded),
             "downside_penalty": float(self._state.last_downside_penalty),
+            "dd_penalty": float(self._state.last_dd_penalty),
+            "profit_run_bonus": float(self._state.last_profit_run_bonus),
+            "trailing_dd": float(self._state.trailing_dd),
             "equity": float(self._state.equity),
             "net_pnl_pct": float(self._state.net_pnl_pct),
         }
@@ -354,6 +622,18 @@ class BaseTradingEnv(gym.Env, ABC):
         """
         self._state.set_downside_ratio(w2_downside_ratio)
 
+    def set_dd_ratio(self, w3_dd_ratio: float):
+        """
+        Forwards dynamic trailing drawdown penalty ratio update to underlying state.
+        """
+        self._state.set_dd_ratio(w3_dd_ratio)
+
+    def set_profit_run_ratio(self, w4_profit_run_ratio: float):
+        """
+        Forwards dynamic profit-run bonus ratio update to underlying state.
+        """
+        self._state.set_profit_run_ratio(w4_profit_run_ratio)
+
 
 class TrainingEnv(BaseTradingEnv):
     """
@@ -384,6 +664,10 @@ class TrainingEnv(BaseTradingEnv):
             "w2_downside_ratio": cfg_training.W2_DOWNSIDE_RATIO,
             "downside_clip_sigma": cfg_training.DOWNSIDE_CLIP_SIGMA,
             "weight_scale": cfg_training.WEIGHT_SCALE,
+            "w3_dd_ratio": cfg_training.W3_DD_RATIO,
+            "w4_profit_run_ratio": cfg_training.W4_PROFIT_RUN_RATIO,
+            "portfolio_pnl_sigma_scale": cfg_training.PORTFOLIO_PNL_SIGMA_SCALE,
+            "portfolio_dd_sigma_scale": cfg_training.PORTFOLIO_DD_SIGMA_SCALE,
         }
 
         super().__init__(state=State_time_step(**state_params))
@@ -484,6 +768,12 @@ def _subproc_worker(remote, parent_remote, env_fn):
                 remote.send(True)
             elif cmd == "set_downside_ratio":
                 env.set_downside_ratio(float(data))
+                remote.send(True)
+            elif cmd == "set_dd_ratio":
+                env.set_dd_ratio(float(data))
+                remote.send(True)
+            elif cmd == "set_profit_run_ratio":
+                env.set_profit_run_ratio(float(data))
                 remote.send(True)
             elif cmd == "close":
                 remote.close()
@@ -622,6 +912,20 @@ class SubprocVecEnv:
         """
         return self._broadcast_scalar(
             "set_downside_ratio", w2_downside_ratio, "w2_downside_ratio"
+        )
+
+    def set_dd_ratio(self, w3_dd_ratio: float):
+        """
+        Broadcasts dynamic trailing drawdown penalty ratio w3 to all worker processes.
+        """
+        return self._broadcast_scalar("set_dd_ratio", w3_dd_ratio, "w3_dd_ratio")
+
+    def set_profit_run_ratio(self, w4_profit_run_ratio: float):
+        """
+        Broadcasts dynamic profit-run new-high bonus ratio w4 to all worker processes.
+        """
+        return self._broadcast_scalar(
+            "set_profit_run_ratio", w4_profit_run_ratio, "w4_profit_run_ratio"
         )
 
     def close(self):

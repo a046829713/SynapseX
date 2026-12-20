@@ -87,8 +87,12 @@ class PPO2Engine:
         self.hidden_size = int(self.cfg.HIDDEN_SIZE)
         self.nlayers = int(self.cfg.NLAYERS)
         self.portfolio_dim = int(self.cfg.PORTFOLIO_DIM)
+        self.portfolio_pnl_sigma_scale = float(self.cfg.PORTFOLIO_PNL_SIGMA_SCALE)
+        self.portfolio_dd_sigma_scale = float(self.cfg.PORTFOLIO_DD_SIGMA_SCALE)
         self.w1_step_return = float(self.cfg.W1_STEP_RETURN)
         self.w2_downside_ratio = float(self.cfg.W2_DOWNSIDE_RATIO)
+        self.w3_dd_ratio = float(self.cfg.W3_DD_RATIO)
+        self.w4_profit_run_ratio = float(self.cfg.W4_PROFIT_RUN_RATIO)
         self.downside_clip_sigma = float(self.cfg.DOWNSIDE_CLIP_SIGMA)
         self.weight_scale = float(self.cfg.WEIGHT_SCALE)
         self.episode_steps = int(self.cfg.EPISODE_STEPS)
@@ -203,7 +207,7 @@ class PPO2Engine:
         self,
         prices: Prices,
         position: float = 0.0,
-        portfolio_state: Optional[Dict[str, Any]] = None,
+        portfolio_state: Optional[Union[PortfolioState, Dict[str, Any]]] = None,
         current_position: Optional[float] = None,
     ) -> Dict[str, np.ndarray]:
         return self.data_adapter.extract_latest_obs(
@@ -212,15 +216,16 @@ class PPO2Engine:
             position=position,
             portfolio_state=portfolio_state,
             current_position=current_position,
+            pnl_sigma_scale=self.portfolio_pnl_sigma_scale,
+            dd_sigma_scale=self.portfolio_dd_sigma_scale,
         )
 
     def _resolve_symbol_portfolio_state(
         self,
         symbol: str,
         portfolio_state: Optional[Dict[str, Any]],
-    ) -> float:
-        state = self.data_adapter.resolve_portfolio_state(symbol, portfolio_state)
-        return state.position
+    ) -> PortfolioState:
+        return self.data_adapter.resolve_portfolio_state(symbol, portfolio_state)
 
     def _apply_deadzone_and_rebalance(
         self, raw_action: float, prev_position: float
@@ -334,6 +339,10 @@ class PPO2Engine:
             w2_downside_ratio=self.w2_downside_ratio,
             downside_clip_sigma=self.downside_clip_sigma,
             weight_scale=self.weight_scale,
+            w3_dd_ratio=self.w3_dd_ratio,
+            w4_profit_run_ratio=self.w4_profit_run_ratio,
+            portfolio_pnl_sigma_scale=self.portfolio_pnl_sigma_scale,
+            portfolio_dd_sigma_scale=self.portfolio_dd_sigma_scale,
         )
         ob_space = spaces.Dict({
             "states": spaces.Box(
@@ -527,6 +536,10 @@ class PPO2Engine:
             test_start_date=effective_start,
             test_end_date=effective_end,
             eval_batch_size=self.eval_batch_size,
+            w3_dd_ratio=self.w3_dd_ratio,
+            w4_profit_run_ratio=self.w4_profit_run_ratio,
+            portfolio_pnl_sigma_scale=self.portfolio_pnl_sigma_scale,
+            portfolio_dd_sigma_scale=self.portfolio_dd_sigma_scale,
         )
 
         os.makedirs(model_output_dir, exist_ok=True)
@@ -757,9 +770,9 @@ class PPO2Engine:
                     continue
                 df = pd.read_csv(symbol_path)
                 prices = self._process_df_to_prices(feature_loader, df)
-                pos = self._resolve_symbol_portfolio_state(symbol, portfolio_state)
-                obs = self._extract_latest_obs(prices, position=pos)
-                symbol_obs_map[symbol] = (obs, pos)
+                p_state = self._resolve_symbol_portfolio_state(symbol, portfolio_state)
+                obs = self._extract_latest_obs(prices, portfolio_state=p_state)
+                symbol_obs_map[symbol] = (obs, p_state.position)
 
         elif isinstance(data_source, pd.DataFrame):
             sym_col = next((c for c in ["tic", "Symbol", "symbol"] if c in data_source.columns), None)
@@ -768,23 +781,23 @@ class PPO2Engine:
                     sym_str = str(sym)
                     sym_df = data_source[data_source[sym_col] == sym]
                     prices = self._process_df_to_prices(feature_loader, sym_df)
-                    pos = self._resolve_symbol_portfolio_state(sym_str, portfolio_state)
-                    obs = self._extract_latest_obs(prices, position=pos)
-                    symbol_obs_map[sym_str] = (obs, pos)
+                    p_state = self._resolve_symbol_portfolio_state(sym_str, portfolio_state)
+                    obs = self._extract_latest_obs(prices, portfolio_state=p_state)
+                    symbol_obs_map[sym_str] = (obs, p_state.position)
             else:
                 sym_name = self.target_symbols[0] if self.target_symbols else "DEFAULT"
                 prices = self._process_df_to_prices(feature_loader, data_source)
-                pos = self._resolve_symbol_portfolio_state(sym_name, portfolio_state)
-                obs = self._extract_latest_obs(prices, position=pos)
-                symbol_obs_map[sym_name] = (obs, pos)
+                p_state = self._resolve_symbol_portfolio_state(sym_name, portfolio_state)
+                obs = self._extract_latest_obs(prices, portfolio_state=p_state)
+                symbol_obs_map[sym_name] = (obs, p_state.position)
 
         elif isinstance(data_source, dict):
             for sym, sym_df in data_source.items():
                 sym_str = str(sym)
                 prices = self._process_df_to_prices(feature_loader, sym_df)
-                pos = self._resolve_symbol_portfolio_state(sym_str, portfolio_state)
-                obs = self._extract_latest_obs(prices, position=pos)
-                symbol_obs_map[sym_str] = (obs, pos)
+                p_state = self._resolve_symbol_portfolio_state(sym_str, portfolio_state)
+                obs = self._extract_latest_obs(prices, portfolio_state=p_state)
+                symbol_obs_map[sym_str] = (obs, p_state.position)
 
         return symbol_obs_map
 
@@ -823,6 +836,10 @@ class PPO2Engine:
             weight_scale=self.weight_scale,
             episode_steps=self.episode_steps,
             eval_batch_size=self.eval_batch_size,
+            w3_dd_ratio=self.w3_dd_ratio,
+            w4_profit_run_ratio=self.w4_profit_run_ratio,
+            portfolio_pnl_sigma_scale=self.portfolio_pnl_sigma_scale,
+            portfolio_dd_sigma_scale=self.portfolio_dd_sigma_scale,
         )
 
         symbols = list(symbol_obs_map.keys())
@@ -876,6 +893,10 @@ class PPO2Engine:
                 weight_scale=self.weight_scale,
                 episode_steps=self.episode_steps,
                 eval_batch_size=self.eval_batch_size,
+                w3_dd_ratio=self.w3_dd_ratio,
+                w4_profit_run_ratio=self.w4_profit_run_ratio,
+                portfolio_pnl_sigma_scale=self.portfolio_pnl_sigma_scale,
+                portfolio_dd_sigma_scale=self.portfolio_dd_sigma_scale,
             )
             raw_acts = evaluator.evaluate_batch_step(
                 batch_obs=batch_obs, apply_deadzone=False, prev_positions=prev_positions
