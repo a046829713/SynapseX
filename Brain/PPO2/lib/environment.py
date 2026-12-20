@@ -53,17 +53,17 @@ def encode_portfolio_features(
     Encodes strictly causal, volatility-normalized, O(1)-bounded 3D portfolio state:
       [position in [0, 1], unrealized_pnl_z in (-1, 1), trailing_dd_z in [0, 1)].
     """
-    pos = float(np.clip(position, 0.0, 1.0))
+    pos = float(np.clip(position, 0.0, 1.0))  # Clipped position ratio in [0, 1]
     if pos <= 0.0:
         return 0.0, 0.0, 0.0
 
     safe_close = max(float(prev_close), 1e-8)
-    safe_sigma = max(float(sigma_prev), float(VOL_FLOOR))
+    safe_sigma = max(float(sigma_prev), float(VOL_FLOOR))  # Previous causal volatility standard deviation (floored at VOL_FLOOR)
     assert np.isfinite(safe_sigma) and safe_sigma > 0.0, (
         f"Invalid causal sigma_prev: {sigma_prev}"
     )
-    pnl_scale = float(pnl_sigma_scale)
-    dd_scale = float(dd_sigma_scale)
+    pnl_scale = float(pnl_sigma_scale)  # Volatility standard deviation scale factor for unrealized profit and loss
+    dd_scale = float(dd_sigma_scale)  # Volatility standard deviation scale factor for trailing drawdown
     assert np.isfinite(pnl_scale) and pnl_scale > 0.0, (
         f"pnl_sigma_scale must be finite and > 0.0, got {pnl_sigma_scale}"
     )
@@ -72,14 +72,14 @@ def encode_portfolio_features(
     )
 
     if avg_entry_price > 0.0:
-        unrl_log_ret = float(np.log(safe_close / max(float(avg_entry_price), 1e-8)))
-        pnl_z = float(np.tanh(unrl_log_ret / (pnl_scale * safe_sigma)))
+        unrl_log_ret = float(np.log(safe_close / max(float(avg_entry_price), 1e-8)))  # Unrealized logarithmic return from average entry price
+        pnl_z = float(np.tanh(unrl_log_ret / (pnl_scale * safe_sigma)))  # Volatility-normalized unrealized profit and loss z-score compressed by tanh into (-1, 1)
     else:
         pnl_z = 0.0
 
     if peak_close_price > 0.0:
-        dd_log = max(0.0, float(np.log(max(float(peak_close_price), 1e-8) / safe_close)))
-        dd_z = float(np.tanh(dd_log / (dd_scale * safe_sigma)))
+        dd_log = max(0.0, float(np.log(max(float(peak_close_price), 1e-8) / safe_close)))  # Logarithmic drawdown from peak close price
+        dd_z = float(np.tanh(dd_log / (dd_scale * safe_sigma)))  # Volatility-normalized trailing drawdown z-score compressed by tanh into [0, 1)
     else:
         dd_z = 0.0
 
@@ -534,9 +534,9 @@ class State_time_step(BasicState):
             dd_sigma_scale=self.portfolio_dd_sigma_scale,
         )
         p_start = len(self.info_list)
-        data_res[:, p_start] = pos
-        data_res[:, p_start + 1] = pnl_z
-        data_res[:, p_start + 2] = dd_z
+        data_res[:, p_start] = pos  # Position ratio in [0, 1]
+        data_res[:, p_start + 1] = pnl_z  # Normalized unrealized profit and loss z-score in (-1, 1)
+        data_res[:, p_start + 2] = dd_z  # Normalized trailing drawdown z-score in [0, 1)
 
         return {"states": data_res}
 

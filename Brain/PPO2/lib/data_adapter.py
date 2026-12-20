@@ -285,8 +285,8 @@ class PPO2DataAdapter:
         )
 
         p_start = len(info_list)
-        data_res[:, p_start] = pos_enc
-        data_res[:, p_start + 1] = pnl_z
-        data_res[:, p_start + 2] = dd_z
+        data_res[:, p_start] = pos_enc  # Position ratio in [0, 1]
+        data_res[:, p_start + 1] = pnl_z  # Normalized unrealized profit and loss z-score in (-1, 1)
+        data_res[:, p_start + 2] = dd_z  # Normalized trailing drawdown z-score in [0, 1)
 
         return {"states": data_res}
