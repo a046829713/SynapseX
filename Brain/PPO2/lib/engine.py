@@ -1,6 +1,7 @@
 import os
 import gc
 import glob
+import pickle
 import time
 import zipfile
 from pathlib import Path
@@ -45,7 +46,7 @@ class PPO2Engine:
         formal: bool = False,
         config: Optional[Union[DictConfig, str]] = None,
         device: Optional[torch.device] = None,
-        base_data_dir: str = "Brain/simulation/test_data",
+        base_data_dir: str = "",
         test_start_date: Optional[str] = None,
         test_end_date: Optional[str] = None,
         eval_batch_size: Optional[int] = None,
@@ -100,14 +101,8 @@ class PPO2Engine:
         self.log_std_min = float(getattr(self.cfg, "LOG_STD_MIN", -5.0))
         self.log_std_max = float(getattr(self.cfg, "LOG_STD_MAX", 1.0))
 
-        cfg_test_start = getattr(self.cfg, "TEST_START_DATE", None)
-        cfg_test_end = getattr(self.cfg, "TEST_END_DATE", None)
-        self.test_start_date = (
-            test_start_date if test_start_date is not None else cfg_test_start
-        )
-        self.test_end_date = (
-            test_end_date if test_end_date is not None else cfg_test_end
-        )
+        self.test_start_date = test_start_date
+        self.test_end_date = test_end_date
 
         # 3. Leaderboard & selection configuration
         cfg_batch_size = int(getattr(self.cfg, "EVAL_BATCH_SIZE", 64))
@@ -242,18 +237,6 @@ class PPO2Engine:
     # -------------------------------------------------------------------------
     # Checkpoint Discovery & Preparation
     # -------------------------------------------------------------------------
-    @staticmethod
-    def _resolve_watch_model_dir(model_dir: Optional[str] = None) -> Optional[str]:
-        if model_dir is not None and str(model_dir).strip() != "":
-            return model_dir
-        saves_root = Path("saves")
-        if saves_root.exists() and saves_root.is_dir():
-            subdirs = [d for d in saves_root.iterdir() if d.is_dir()]
-            if subdirs:
-                latest_dir = max(subdirs, key=lambda d: (d.stat().st_mtime, d.name))
-                return str(latest_dir)
-        return None
-
     def _discover_models(self, model_dir: Optional[str] = None) -> List[str]:
         if model_dir is not None:
             target_path = Path(model_dir)
@@ -297,6 +280,7 @@ class PPO2Engine:
 
         # 1. Resolve target symbols
         if target_symbols is not None and len(target_symbols) > 0:
+            
             resolved_symbols = []
             for s in target_symbols:
                 base_s = s.split("-")[0].replace(".csv", "")
@@ -407,6 +391,10 @@ class PPO2Engine:
         t0 = time.time()
         loaded_data: Dict[str, Tuple[Prices, np.ndarray]] = {}
         for symbol in self.target_symbols:
+
+
+
+
             symbol_fname = self.symbol_file_map.get(symbol, f"{symbol}.csv")
             symbol_path = os.path.join(self.base_data_dir, symbol_fname)
             if not os.path.exists(symbol_path):
@@ -444,7 +432,6 @@ class PPO2Engine:
         effective_start: Optional[str],
         effective_end: Optional[str],
         use_cache: bool,
-        min_file_age_sec: float,
         feature_loader: OriginalDataFeature,
         manifest_rows: List[Dict[str, Any]],
         model_records: List[Dict[str, Any]],
@@ -478,20 +465,9 @@ class PPO2Engine:
                     )
                 )
                 return
-        # 2. File age guard
+        # 2. Checkpoint existence guard
         if not os.path.exists(model_path):
             return
-        if min_file_age_sec > 0.0:
-            try:
-                age = time.time() - os.path.getmtime(model_path)
-                if age < min_file_age_sec:
-                    print(
-                        f"[PPO2Engine] Deferring recently modified checkpoint "
-                        f"'{model_name}' (age={age:.2f}s < {min_file_age_sec:.2f}s) to next cycle."
-                    )
-                    return
-            except OSError:
-                return
 
         print(
             f"\n[{model_idx + 1}/{len(self.model_paths)}] Testing Model: "
@@ -502,12 +478,19 @@ class PPO2Engine:
         agent = self.build_agent()
         try:
             self.load_checkpoint(agent, model_path)
-        except (EOFError, zipfile.BadZipFile, OSError, RuntimeError, ValueError, KeyError) as exc:
-            msg = str(exc)
-            if min_file_age_sec > 0.0 and ("unexpected EOF" in msg or "PytorchStreamReader" in msg):
-                print(f"[PPO2Engine] Warning: Checkpoint '{model_path}' still being written; deferring.")
-            else:
-                print(f"[PPO2Engine] Warning: Skipping incompatible checkpoint '{model_path}': {exc}")
+        except (
+            EOFError,
+            pickle.UnpicklingError,
+            zipfile.BadZipFile,
+            OSError,
+            RuntimeError,
+            ValueError,
+            KeyError,
+        ) as exc:
+            print(
+                f"[PPO2Engine] Warning: Skipping incompatible or corrupted checkpoint "
+                f"'{model_path}': {exc}"
+            )
             del agent
             gc.collect()
             if torch.cuda.is_available():
@@ -622,7 +605,6 @@ class PPO2Engine:
         test_end_date: Optional[str] = None,
         top_k: Optional[int] = None,
         use_cache: bool = True,
-        min_file_age_sec: float = 0.0,
     ) -> pd.DataFrame:
         """
             Streaming multi-model batch test execution with O(1) memory footprint.
@@ -649,7 +631,6 @@ class PPO2Engine:
                 effective_start=effective_start,
                 effective_end=effective_end,
                 use_cache=use_cache,
-                min_file_age_sec=min_file_age_sec,
                 feature_loader=feature_loader,
                 manifest_rows=manifest_rows,
                 model_records=model_records,
@@ -669,86 +650,6 @@ class PPO2Engine:
             model_records=model_records, output_dir=output_dir, top_k=effective_top_k
         )
         return manifest_df
-
-    # -------------------------------------------------------------------------
-    # Sidecar Watcher Mode
-    # -------------------------------------------------------------------------
-    def watch_and_evaluate(
-        self,
-        output_dir: str = "results/ppo2_orders",
-        model_dir: Optional[str] = None,
-        target_symbols: Optional[List[str]] = None,
-        poll_interval: float = 30.0,
-        top_k: Optional[int] = None,
-        min_file_age_sec: float = 2.0,
-        max_idle_polls: Optional[int] = None,
-    ) -> pd.DataFrame:
-        """
-        Periodically scans for new checkpoints and updates leaderboard incrementally.
-        """
-        effective_top_k = int(top_k) if top_k is not None else self.leaderboard_top_k
-        poll_sec = max(0.5, float(poll_interval))
-        idle_polls = 0
-        os.makedirs(output_dir, exist_ok=True)
-
-        print("=" * 70)
-        print(f"[PPO2Engine] Starting Sidecar Watcher Mode (poll_interval={poll_sec}s)")
-        print(f"[PPO2Engine] Output Directory: {output_dir}")
-        print("[PPO2Engine] Press Ctrl+C at any time to stop watching cleanly.")
-        print("=" * 70)
-
-        try:
-            while True:
-                active_model_dir = self._resolve_watch_model_dir(model_dir)
-                self.prepare(target_symbols=target_symbols, model_dir=active_model_dir)
-
-                pending_models = []
-                now_ts = time.time()
-                for m_path in self.model_paths:
-                    if not os.path.exists(m_path):
-                        continue
-                    if min_file_age_sec > 0.0:
-                        try:
-                            if (now_ts - os.path.getmtime(m_path)) < min_file_age_sec:
-                                continue
-                        except OSError:
-                            continue
-                    m_name = Path(m_path).stem
-                    m_manifest = os.path.join(output_dir, m_name, "manifest.json")
-                    if self._is_valid_manifest_cache(m_manifest, self.test_start_date, self.test_end_date) is None:
-                        pending_models.append(m_path)
-
-                leaderboard_file = os.path.join(output_dir, "leaderboard.csv")
-                if pending_models or (self.model_paths and not os.path.exists(leaderboard_file)):
-                    print(
-                        f"\n[Watcher] Detected {len(pending_models)} new checkpoint(s) "
-                        f"in '{active_model_dir or 'default'}'. Updating leaderboard..."
-                    )
-                    self.run_test(
-                        output_dir=output_dir,
-                        top_k=effective_top_k,
-                        use_cache=True,
-                        min_file_age_sec=min_file_age_sec,
-                    )
-                    idle_polls = 0
-                else:
-                    idle_polls += 1
-                    print(
-                        f"[Watcher] No new checkpoints (total tracked: {len(self.model_paths)}). "
-                        f"Idle poll #{idle_polls}..."
-                    )
-
-                if max_idle_polls is not None and idle_polls >= int(max_idle_polls):
-                    print(f"[Watcher] Reached max_idle_polls={max_idle_polls}. Exiting watcher.")
-                    break
-                time.sleep(poll_sec)
-        except KeyboardInterrupt:
-            print("\n[Watcher] Interrupted by user (Ctrl+C). Leaderboard state is safely saved.")
-
-        if self.last_leaderboard_df is not None:
-            return self.last_leaderboard_df
-        leaderboard_file = os.path.join(output_dir, "leaderboard.csv")
-        return pd.read_csv(leaderboard_file) if os.path.exists(leaderboard_file) else pd.DataFrame()
 
     # -------------------------------------------------------------------------
     # Formal Live Mode Order Map

@@ -47,6 +47,8 @@ from Brain.PPO2.lib.model import MambaContinuousActorCritic  # noqa: E402
 CHECKPOINT_PATH: str = "Brain/PPO2/Meta/checkpoint_iter_9000.pt"
 CONFIG_PATH: str = "configs/training/ppo_v2.yaml"
 SPLIT: str = "train"                  # "train" | "test" | "all"
+TEST_START_DATE: Optional[str] = None # SPLIT="test" 時 None 代表自動取 > TRAIN_END_DATE；填 "" 代表不限起日；或手動指定日期
+TEST_END_DATE: Optional[str] = None   # SPLIT="test" 時 None 或 "" 代表不限迄日；或手動指定日期
 SYMBOLS: Optional[List[str]] = None   # None 代表依 SEED 隨機抽取 NUM_SYMBOLS 檔；或手動填如 ["ETHUSDT-F-30-Min", "SOLUSDT-F-30-Min"]
 NUM_SYMBOLS: int = 8
 SAMPLES_PER_SYMBOL: int = 20
@@ -193,6 +195,8 @@ def sample_observation_windows(
     samples_per_symbol: int = 20,
     position_mode: str = "binary",
     seed: int = 0,
+    test_start_date: Optional[str] = None,
+    test_end_date: Optional[str] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """
     Samples real market observation windows using OriginalDataFeature + State_time_step.encode()
@@ -245,16 +249,33 @@ def sample_observation_windows(
         if getattr(cfg, "TRAIN_END_DATE", None)
         else None
     )
+    test_start_unbounded = (
+        test_start_date is not None and str(test_start_date).strip() == ""
+    )
     test_start_ts = (
-        pd.to_datetime(cfg.TEST_START_DATE)
-        if getattr(cfg, "TEST_START_DATE", None)
+        pd.to_datetime(str(test_start_date).strip())
+        if test_start_date is not None and str(test_start_date).strip() != ""
         else None
     )
     test_end_ts = (
-        pd.to_datetime(cfg.TEST_END_DATE)
-        if getattr(cfg, "TEST_END_DATE", None)
+        pd.to_datetime(str(test_end_date).strip())
+        if test_end_date is not None and str(test_end_date).strip() != ""
         else None
     )
+    if test_start_ts is not None and test_end_ts is not None:
+        assert test_start_ts <= test_end_ts, (
+            f"TEST_START_DATE ('{test_start_date}') must be <= TEST_END_DATE ('{test_end_date}')"
+        )
+    elif (
+        split_norm == "test"
+        and not test_start_unbounded
+        and test_start_ts is None
+        and train_end_ts is not None
+        and test_end_ts is not None
+    ):
+        assert train_end_ts < test_end_ts, (
+            f"TEST_END_DATE ('{test_end_date}') must be > TRAIN_END_DATE ('{cfg.TRAIN_END_DATE}')"
+        )
 
     feature_loader = OriginalDataFeature()
     state_encoder = State_time_step(
@@ -310,11 +331,13 @@ def sample_observation_windows(
 
         if split_norm == "test":
             dt_idx = pd.to_datetime(cleaned.index)
-            min_off = (
-                max(bars_count, int(dt_idx.searchsorted(test_start_ts, side="left")))
-                if test_start_ts is not None
-                else bars_count
-            )
+            if test_start_ts is not None:
+                start_bound_idx = int(dt_idx.searchsorted(test_start_ts, side="left"))
+            elif test_start_unbounded or train_end_ts is None:
+                start_bound_idx = bars_count
+            else:
+                start_bound_idx = int(dt_idx.searchsorted(train_end_ts, side="right"))
+            min_off = max(bars_count, start_bound_idx)
             max_off = (
                 min(n_bars - 1, int(dt_idx.searchsorted(test_end_ts, side="right")))
                 if test_end_ts is not None
@@ -934,6 +957,8 @@ def run_diagnostics(
     checkpoint_path: str = CHECKPOINT_PATH,
     config_path: str = CONFIG_PATH,
     split: str = SPLIT,
+    test_start_date: Optional[str] = TEST_START_DATE,
+    test_end_date: Optional[str] = TEST_END_DATE,
     symbols: Optional[List[str]] = SYMBOLS,
     num_symbols: int = NUM_SYMBOLS,
     samples_per_symbol: int = SAMPLES_PER_SYMBOL,
@@ -962,6 +987,8 @@ def run_diagnostics(
         samples_per_symbol=samples_per_symbol,
         position_mode=position_mode,
         seed=seed,
+        test_start_date=test_start_date,
+        test_end_date=test_end_date,
     )
 
     feature_names = get_state_feature_names(ckpt_meta["portfolio_dim"])
