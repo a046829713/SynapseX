@@ -26,7 +26,7 @@ from nested_learning.logging_utils import BaseLogger, NullLogger, init_logger
 import time
 from Brain.HopeDQN.lib.environment import TrainingEnv
 from utils.AppSetting import UpdateConfig
-from Brain.Common.optimization import opitmizar
+from Brain.Common.optimization import Optimizer
 from Brain.Common.agent import DQNAgent
 from Brain.Common.actions import EpsilonGreedyActionSelector
 from Brain.Common.experience import SequentialExperienceReplayBuffer
@@ -359,7 +359,7 @@ def run_dqn_training_loop(
 
 
     # 已針對dain 進行優化
-    optimizer_instance = opitmizar(
+    optimizer_instance = Optimizer(
         net=policy_net, learning_rate=cfg.optim.lr, lambda_l2=cfg.optim.weight_decay
     ).get_optimizer()
 

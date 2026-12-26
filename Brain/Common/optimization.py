@@ -1,7 +1,7 @@
+import math
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from typing import Optional
 
 
 def build_optimizer(
@@ -12,13 +12,22 @@ def build_optimizer(
     eps: float = 1e-5,
 ) -> optim.AdamW:
     """
-    Builds a specialized AdamW optimizer for models containing DAIN (dean) layers:
+    Builds a specialized AdamW optimizer for models containing Mamba2 / DAIN (dean) layers:
     1. Special layers in `dean` (mean_layer, scaling_layer, gating_layer) use dedicated
        learning rates (scaled by mean_lr, scale_lr, gate_lr) and 0.0 weight decay.
-    2. LayerNorm/normalization layers, bias parameters, and `log_std` parameters are excluded from weight decay.
-    3. Remaining model parameters receive standard weight decay.
+    2. All 0D/1D parameters (`param.ndim < 2`), parameters explicitly tagged with
+       `_no_weight_decay=True` (e.g., Mamba2 `A_log`, `D`, `dt_bias`), LayerNorm/RMSNorm
+       weights (including unnamed `nn.Sequential` LayerNorm modules), biases, and `log_std`
+       are strictly excluded from weight decay.
+    3. Remaining >=2D weight tensors (Linear matrices, Conv1d kernels) receive decoupled AdamW decay.
     4. Default eps=1e-5 aligns with OpenAI Baselines PPO2 for numerical gradient stability.
     """
+    assert math.isfinite(lr) and lr > 0.0, f"lr must be finite and > 0.0, got {lr}"
+    assert math.isfinite(weight_decay) and weight_decay >= 0.0, (
+        f"weight_decay must be finite and >= 0.0, got {weight_decay}"
+    )
+    assert math.isfinite(eps) and eps > 0.0, f"eps must be finite and > 0.0, got {eps}"
+
     dean_params_ids = set()
     if hasattr(model, "dean"):
         dean_params_ids.update(id(p) for p in model.dean.parameters())
@@ -29,11 +38,11 @@ def build_optimizer(
     for name, param in model.named_parameters():
         if not param.requires_grad or id(param) in dean_params_ids:
             continue
-        if "norm" in name or name.endswith(".bias") or "log_std" in name:
+        if param.ndim < 2 or bool(getattr(param, "_no_weight_decay", False)):
             no_decay_params.append(param)
         else:
             decay_params.append(param)
-
+            
     param_groups = [
         {"params": decay_params, "lr": lr, "weight_decay": weight_decay},
         {"params": no_decay_params, "lr": lr, "weight_decay": 0.0},
@@ -61,9 +70,9 @@ def build_optimizer(
     return optim.AdamW(param_groups, eps=eps)
 
 
-class opitmizar:
+class Optimizer:
     """
-    Backward-compatible wrapper for DAIN optimizer instantiation.
+    Wrapper for DAIN optimizer instantiation.
     """
     def __init__(
         self,
@@ -85,9 +94,3 @@ class opitmizar:
 
     def get_optimizer(self) -> optim.AdamW:
         return self.optimizer
-
-
-# Proper alias for clean naming
-Optimizer = opitmizar
-
-        
