@@ -1,6 +1,7 @@
-from typing import Optional, Sequence
+from typing import Dict, Optional, Sequence
 import collections
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 import pandas as pd
 from Brain.Common.env_components import BasicState
 
@@ -30,6 +31,172 @@ def soft_clip(x: np.ndarray, limit: float = SOFT_CLIP_LIMIT) -> np.ndarray:
     preserving near-linearity around zero while damping extreme outlier spikes.
     """
     return limit * np.tanh(x / limit)
+
+
+def shift_1d(
+    x: np.ndarray, periods: int = 1, fill_value: float = np.nan
+) -> np.ndarray:
+    """
+    Pure NumPy 1D shift equivalent to pd.Series.shift(periods, fill_value=fill_value).
+    Positive periods shift forward in time (causal lag: out[t] = x[t - periods]).
+    """
+    arr = np.asarray(x, dtype=np.float64)
+    if arr.ndim != 1:
+        raise ValueError(f"shift_1d expects a 1D array, got shape {arr.shape}")
+    shift = int(periods)
+    n = arr.size
+    if shift == 0:
+        return arr.copy()
+    out = np.full(n, fill_value, dtype=np.float64)
+    if n == 0 or abs(shift) >= n:
+        return out
+    if shift > 0:
+        out[shift:] = arr[:-shift]
+    else:
+        out[:shift] = arr[-shift:]
+    return out
+
+
+def _causal_ewma_mean_loop(
+    x: np.ndarray, span: int, min_periods: int = 1
+) -> np.ndarray:
+    """
+    Explicit scalar causal EWMA recurrence matching
+    pd.Series.ewm(span=span, min_periods=min_periods, adjust=False, ignore_na=False).mean():
+      alpha = 2 / (span + 1), beta = 1 - alpha
+      y_t   = beta * y_{t-1} + alpha * x_t   (for contiguous valid observations)
+    Also handles internal NaN gaps via exact weight decay old_wt *= beta.
+    """
+    arr = np.asarray(x, dtype=np.float64)
+    n = arr.size
+    out = np.full(n, np.nan, dtype=np.float64)
+    if n == 0:
+        return out
+
+    alpha = 2.0 / (float(span) + 1.0)
+    beta = 1.0 - alpha
+
+    y = 0.0
+    old_wt = 1.0
+    nobs = 0
+    has_val = False
+
+    for i in range(n):
+        v = arr[i]
+        if np.isfinite(v):
+            nobs += 1
+            if not has_val:
+                y = v
+                old_wt = 1.0
+                has_val = True
+            elif beta <= 0.0:
+                y = v
+                old_wt = 1.0
+            else:
+                old_wt *= beta
+                if old_wt == beta:
+                    y = beta * y + alpha * v
+                else:
+                    y = (old_wt * y + alpha * v) / (old_wt + alpha)
+                old_wt = 1.0
+        elif has_val:
+            old_wt *= beta
+
+        if has_val and nobs >= min_periods:
+            out[i] = y
+
+    return out
+
+
+def causal_ewma_mean(
+    x: np.ndarray, span: int, min_periods: int = 1
+) -> np.ndarray:
+    """
+    Pure NumPy causal EWMA (adjust=False, ignore_na=False).
+    Uses a numerically bounded chunked vectorized recurrence for contiguous finite tails:
+      y[pos + k] = beta^(k + 1) * (y_prev + alpha * cumsum(x[pos:end] * beta^(-(idx + 1)))[k])
+    and falls back to _causal_ewma_mean_loop when internal NaN/Inf values are present.
+
+    alpha (新資訊權重 / 反應速度）
+    beta (記憶留存率 / 衰減因子 / 慣性）
+    """
+    arr = np.asarray(x, dtype=np.float64)
+    if arr.ndim != 1:
+        raise ValueError(
+            f"causal_ewma_mean expects a 1D array, got shape {arr.shape}"
+        )
+    span_int = int(span)
+    min_p = int(min_periods)
+    if span_int < 1:
+        raise ValueError(f"span must be >= 1, got {span}")
+    if min_p < 1:
+        raise ValueError(f"min_periods must be >= 1, got {min_periods}")
+
+    n = arr.size
+    out = np.full(n, np.nan, dtype=np.float64)
+    if n == 0:
+        return out
+
+    valid = np.isfinite(arr)
+    if not np.any(valid):
+        return out
+
+    first_valid = int(np.argmax(valid))
+    if not np.all(valid[first_valid:]):
+        return _causal_ewma_mean_loop(arr, span=span_int, min_periods=min_p)
+
+    x_sub = arr[first_valid:]
+
+    alpha = 2.0 / (float(span_int) + 1.0)
+    beta = 1.0 - alpha
+    m = x_sub.size
+
+    if beta <= 0.0:
+        y_sub = x_sub.copy()
+    else:
+        # Keep beta^(-chunk) <= 1e6 to eliminate overflow/underflow
+        chunk = max(16, min(512, int(13.8 / (-np.log(beta)))))
+        y_sub = np.empty(m, dtype=np.float64)
+        y_sub[0] = x_sub[0]
+        if m > 1:
+            idx = np.arange(chunk, dtype=np.float64)
+            pows = beta ** (idx + 1.0)
+            inv_pows = beta ** (-(idx + 1.0))
+            y_prev = y_sub[0]
+            pos = 1
+            while pos < m:
+                end = min(pos + chunk, m)
+                blk_len = end - pos
+                cs = np.cumsum(x_sub[pos:end] * inv_pows[:blk_len])
+                y_blk = pows[:blk_len] * (y_prev + alpha * cs)
+                y_sub[pos:end] = y_blk
+                y_prev = y_blk[-1]
+                pos = end
+
+    if min_p > 1:
+        y_sub[: min_p - 1] = np.nan
+
+    out[first_valid:] = y_sub
+    return out
+
+
+def rolling_sma(x: np.ndarray, window: int) -> np.ndarray:
+    """
+    Pure NumPy causal Simple Moving Average via sliding_window_view.
+    Exact window arithmetic mean with no cumulative cancellation drift and local NaN scope.
+    """
+    arr = np.asarray(x, dtype=np.float64)
+    if arr.ndim != 1:
+        raise ValueError(f"rolling_sma expects a 1D array, got shape {arr.shape}")
+    win = int(window)
+    if win < 1:
+        raise ValueError(f"window must be >= 1, got {window}")
+
+    n = arr.size
+    out = np.full(n, np.nan, dtype=np.float64)
+    if n >= win:
+        out[win - 1 :] = sliding_window_view(arr, window_shape=win).mean(axis=-1)
+    return out
 
 
 class OriginalDataFeature:
@@ -134,80 +301,37 @@ class OriginalDataFeature:
         """
         out = df.copy()
         if len(out) == 0:
-            for col in BasicState.MARKET_FEATURES:
-                out[col] = np.empty(0, dtype=np.float64)
+            empty_features = self._compute_market_features_numpy(
+                open_=np.empty(0, dtype=np.float64),
+                high=np.empty(0, dtype=np.float64),
+                low=np.empty(0, dtype=np.float64),
+                close=np.empty(0, dtype=np.float64),
+                quote_av=np.empty(0, dtype=np.float64),
+                trades=np.empty(0, dtype=np.float64),
+                tb_quote_av=np.empty(0, dtype=np.float64),
+                periods=periods,
+            )
+            for col, values in empty_features.items():
+                out[col] = values
             return out
 
-        o = out["Open"].to_numpy(dtype=np.float64)
-        h = out["High"].to_numpy(dtype=np.float64)
-        l = out["Low"].to_numpy(dtype=np.float64)
-        c = out["Close"].to_numpy(dtype=np.float64)
-
-        # Defensive OHLC envelope so upper_wick >= 0 and lower_wick >= 0 always hold
-        oc_max = np.maximum(o, c)
-        oc_min = np.minimum(o, c)
-        h_safe = np.maximum(h, oc_max)
-        l_safe = np.minimum(l, oc_min)
-
-        close_s = pd.Series(c, index=out.index, dtype=np.float64)
-        prev_c = close_s.shift(1).to_numpy(dtype=np.float64)
-        log_ret = np.log(c / prev_c)
-        log_ret_s = pd.Series(log_ret, index=out.index, dtype=np.float64)
-
-        # Causal EWMA RMS volatility (zero-centered, no demeaning)
-        sigma_long_s = np.sqrt(
-            log_ret_s.pow(2)
-            .ewm(span=VOL_LONG_SPAN, min_periods=VOL_LONG_MIN_PERIODS, adjust=False)
-            .mean()
-        ).clip(lower=VOL_FLOOR)
-        sigma_short_s = np.sqrt(
-            log_ret_s.pow(2)
-            .ewm(span=VOL_SHORT_SPAN, min_periods=VOL_SHORT_MIN_PERIODS, adjust=False)
-            .mean()
-        ).clip(lower=VOL_FLOOR)
-
-        # Ex-ante volatility sigma_{t-1} scales bar t without self-damping breakouts
-        sigma_prev = sigma_long_s.shift(1).to_numpy(dtype=np.float64)
-        sigma_long = sigma_long_s.to_numpy(dtype=np.float64)
-        sigma_short = sigma_short_s.to_numpy(dtype=np.float64)
-
-        # 1. Orthogonal 4-DoF candlestick features
-        out["ret_gap"] = soft_clip(np.log(o / prev_c) / sigma_prev)
-        out["candle_body"] = soft_clip(np.log(c / o) / sigma_prev)
-        out["upper_wick"] = soft_clip(np.log(h_safe / oc_max) / sigma_prev)
-        out["lower_wick"] = soft_clip(np.log(oc_min / l_safe) / sigma_prev)
-
-        # 2. Multi-horizon SMA trend deviations
-        for p in periods:
-            p_int = int(p)
-            sma = close_s.rolling(window=p_int).mean().to_numpy(dtype=np.float64)
-            scale_p = sigma_prev * np.sqrt(float(p_int) / 3.0)
-            out[f"ma_dev_{p_int}"] = soft_clip(np.log(c / sma) / scale_p)
-
-        # 3. Relative volatility expansion feature
-        out["vol_expansion"] = soft_clip(np.log(sigma_short / sigma_long))
-
-        # 4. Volume & order flow microstructure features (causal log-EMA)
-        q = np.maximum(out["quote_av"].to_numpy(dtype=np.float64), 0.0)
-        trades = np.maximum(out["trades"].to_numpy(dtype=np.float64), 0.0)
-        tbq = np.maximum(out["tb_quote_av"].to_numpy(dtype=np.float64), 0.0)
-
-        log_q_s = pd.Series(np.log1p(q), index=out.index, dtype=np.float64)
-        log_t_s = pd.Series(np.log1p(trades), index=out.index, dtype=np.float64)
-        log_q_ema = (
-            log_q_s.ewm(span=VOL_EMA_SPAN, adjust=False).mean().to_numpy(dtype=np.float64)
-        )
-        log_t_ema = (
-            log_t_s.ewm(span=VOL_EMA_SPAN, adjust=False).mean().to_numpy(dtype=np.float64)
+        features = self._compute_market_features_numpy(
+            open_=out["Open"].to_numpy(dtype=np.float64),
+            high=out["High"].to_numpy(dtype=np.float64),
+            low=out["Low"].to_numpy(dtype=np.float64),
+            close=out["Close"].to_numpy(dtype=np.float64),
+            quote_av=out["quote_av"].to_numpy(dtype=np.float64),
+            trades=out["trades"].to_numpy(dtype=np.float64),
+            tb_quote_av=out["tb_quote_av"].to_numpy(dtype=np.float64),
+            periods=periods,
         )
 
-        out["rel_quote_vol"] = soft_clip(log_q_s.to_numpy(dtype=np.float64) - log_q_ema)
-        out["rel_trades"] = soft_clip(log_t_s.to_numpy(dtype=np.float64) - log_t_ema)
-        imb = np.where(q > 0.0, 2.0 * (tbq / np.maximum(q, 1e-12)) - 1.0, 0.0)
-        out["taker_imbalance"] = np.clip(imb, -1.0, 1.0)
+        valid_mask = np.ones(len(out), dtype=bool)
+        for col, values in features.items():
+            out[col] = values
+            valid_mask &= ~np.isnan(values)
 
-        out = out.dropna(subset=list(BasicState.MARKET_FEATURES)).copy()
-        return out
+        return out.iloc[valid_mask].copy()
 
     def add_time_feature(self, df: pd.DataFrame, first_date=None) -> pd.DataFrame:
         out = df.copy()
@@ -249,3 +373,114 @@ class OriginalDataFeature:
                 for col in BasicState.STATIONARY_TIME_FEATURES
             },
         )
+
+    def _compute_market_features_numpy(
+        self,
+        open_: np.ndarray,
+        high: np.ndarray,
+        low: np.ndarray,
+        close: np.ndarray,
+        quote_av: np.ndarray,
+        trades: np.ndarray,
+        tb_quote_av: np.ndarray,
+        periods: Sequence[int] = (30, 60, 120, 240, 360),
+    ) -> Dict[str, np.ndarray]:
+        """
+        Pure NumPy computation of the 13 strictly causal, scale-invariant,
+        uncentered volatility-normalized market features.
+        Returns a dict of 1D float64 arrays aligned to the input length (including warmup NaNs)
+        for transparent manual verification and direct array-level auditing.
+        """
+        o = np.asarray(open_, dtype=np.float64)
+        h = np.asarray(high, dtype=np.float64)
+        l = np.asarray(low, dtype=np.float64)
+        c = np.asarray(close, dtype=np.float64)
+        q_raw = np.asarray(quote_av, dtype=np.float64)
+        tr_raw = np.asarray(trades, dtype=np.float64)
+        tbq_raw = np.asarray(tb_quote_av, dtype=np.float64)
+
+        arrays = (o, h, l, c, q_raw, tr_raw, tbq_raw)
+        for arr in arrays:
+            if arr.ndim != 1:
+                raise ValueError(
+                    f"All market inputs must be 1D arrays, got shape {arr.shape}"
+                )
+        n = c.size
+        if any(arr.size != n for arr in arrays):
+            raise ValueError(
+                "All market input arrays must have identical length, got "
+                f"{[arr.size for arr in arrays]}"
+            )
+
+        period_ints = tuple(int(p) for p in periods)
+        if n == 0:
+            features: Dict[str, np.ndarray] = {
+                "ret_gap": np.empty(0, dtype=np.float64),
+                "candle_body": np.empty(0, dtype=np.float64),
+                "upper_wick": np.empty(0, dtype=np.float64),
+                "lower_wick": np.empty(0, dtype=np.float64),
+            }
+            for p_int in period_ints:
+                features[f"ma_dev_{p_int}"] = np.empty(0, dtype=np.float64)
+            features["vol_expansion"] = np.empty(0, dtype=np.float64)
+            features["rel_quote_vol"] = np.empty(0, dtype=np.float64)
+            features["rel_trades"] = np.empty(0, dtype=np.float64)
+            features["taker_imbalance"] = np.empty(0, dtype=np.float64)
+            return features
+
+        # Defensive OHLC envelope so upper_wick >= 0 and lower_wick >= 0 always hold
+        oc_max = np.maximum(o, c)
+        oc_min = np.minimum(o, c)
+        h_safe = np.maximum(h, oc_max)
+        l_safe = np.minimum(l, oc_min)
+
+        prev_c = shift_1d(c, periods=1)
+        log_ret_sq = np.square(np.log(c / prev_c))
+
+        # Causal EWMA RMS volatility (zero-centered, no demeaning)
+        ewma_var_long = causal_ewma_mean(
+            log_ret_sq, span=VOL_LONG_SPAN, min_periods=VOL_LONG_MIN_PERIODS
+        )
+
+        ewma_var_short = causal_ewma_mean(
+            log_ret_sq, span=VOL_SHORT_SPAN, min_periods=VOL_SHORT_MIN_PERIODS
+        )
+        sigma_long = np.maximum(np.sqrt(np.maximum(ewma_var_long, 0.0)), VOL_FLOOR)
+        sigma_short = np.maximum(np.sqrt(np.maximum(ewma_var_short, 0.0)), VOL_FLOOR)
+
+        # Ex-ante volatility sigma_{t-1} scales bar t without self-damping breakouts
+        sigma_prev = shift_1d(sigma_long, periods=1)
+
+        features = {
+            # 1. Orthogonal 4-DoF candlestick features
+            "ret_gap": soft_clip(np.log(o / prev_c) / sigma_prev),
+            "candle_body": soft_clip(np.log(c / o) / sigma_prev),
+            "upper_wick": soft_clip(np.log(h_safe / oc_max) / sigma_prev),
+            "lower_wick": soft_clip(np.log(oc_min / l_safe) / sigma_prev),
+        }
+
+        # 2. Multi-horizon SMA trend deviations
+        for p_int in period_ints:
+            sma = rolling_sma(c, window=p_int)
+            scale_p = sigma_prev * np.sqrt(float(p_int) / 3.0)
+            features[f"ma_dev_{p_int}"] = soft_clip(np.log(c / sma) / scale_p)
+
+        # 3. Relative volatility expansion feature
+        features["vol_expansion"] = soft_clip(np.log(sigma_short / sigma_long))
+
+        # 4. Volume & order flow microstructure features (causal log-EMA)
+        q = np.maximum(q_raw, 0.0)
+        tr = np.maximum(tr_raw, 0.0)
+        tbq = np.maximum(tbq_raw, 0.0)
+
+        log_q = np.log1p(q)
+        log_t = np.log1p(tr)
+        log_q_ema = causal_ewma_mean(log_q, span=VOL_EMA_SPAN, min_periods=1)
+        log_t_ema = causal_ewma_mean(log_t, span=VOL_EMA_SPAN, min_periods=1)
+
+        features["rel_quote_vol"] = soft_clip(log_q - log_q_ema)
+        features["rel_trades"] = soft_clip(log_t - log_t_ema)
+        imb = np.where(q > 0.0, 2.0 * (tbq / np.maximum(q, 1e-12)) - 1.0, 0.0)
+        features["taker_imbalance"] = np.clip(imb, -1.0, 1.0)
+
+        return features
