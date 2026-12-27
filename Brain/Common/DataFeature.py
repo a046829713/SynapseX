@@ -33,9 +33,6 @@ def soft_clip(x: np.ndarray, limit: float = SOFT_CLIP_LIMIT) -> np.ndarray:
 
 
 class OriginalDataFeature:
-    def __init__(self) -> None:
-        self.df: Optional[pd.DataFrame] = None
-
     def cleanData(self, df: pd.DataFrame) -> pd.DataFrame:
         """
         Causally cleans market OHLCV data without look-ahead bias:
@@ -81,7 +78,6 @@ class OriginalDataFeature:
         cleaned = self.cleanData(df)
         cleaned = self.add_market_features(cleaned)
         cleaned = self.add_time_feature(cleaned, first_date)
-        self.df = cleaned
         out_dict[symbol] = self.load_relative(cleaned)
         return out_dict
 
@@ -116,7 +112,6 @@ class OriginalDataFeature:
             if len(cleaned) < max(1, int(min_bars)):
                 continue
             cleaned = self.add_time_feature(cleaned)
-            self.df = cleaned
             out_dict[symbolName] = self.load_relative(cleaned)
 
         return out_dict
@@ -230,28 +225,27 @@ class OriginalDataFeature:
 
         return out
 
-    def load_relative(self, df: Optional[pd.DataFrame] = None) -> Prices:
+    def load_relative(self, df: pd.DataFrame) -> Prices:
         """
         從已計算完成特徵的 DataFrame 封裝 23 欄 Prices namedtuple：
           - 4 原始執行價格：open, high, low, close
           - 13 維波動率歸一化市場特徵：BasicState.MARKET_FEATURES
           - 6 維平穩週期時間特徵：BasicState.STATIONARY_TIME_FEATURES
         """
-        src = df if df is not None else self.df
-        if src is None:
-            raise ValueError("DataFrame is not loaded; pass df or run feature enrichment first.")
+        if df is None:
+            raise ValueError("DataFrame must not be None; pass an enriched DataFrame.")
 
         return Prices(
-            open=src["Open"].to_numpy(dtype=np.float64),
-            high=src["High"].to_numpy(dtype=np.float64),
-            low=src["Low"].to_numpy(dtype=np.float64),
-            close=src["Close"].to_numpy(dtype=np.float64),
+            open=df["Open"].to_numpy(dtype=np.float64),
+            high=df["High"].to_numpy(dtype=np.float64),
+            low=df["Low"].to_numpy(dtype=np.float64),
+            close=df["Close"].to_numpy(dtype=np.float64),
             **{
-                col: src[col].to_numpy(dtype=np.float64)
+                col: df[col].to_numpy(dtype=np.float64)
                 for col in BasicState.MARKET_FEATURES
             },
             **{
-                col: src[col].to_numpy(dtype=np.float64)
+                col: df[col].to_numpy(dtype=np.float64)
                 for col in BasicState.STATIONARY_TIME_FEATURES
             },
         )

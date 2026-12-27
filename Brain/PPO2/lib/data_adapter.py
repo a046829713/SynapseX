@@ -99,12 +99,12 @@ class PPO2DataAdapter:
         return PortfolioState(0.0, 0.0, 0.0)
 
     @staticmethod
-    def process_df_to_prices(
+    def _enrich_df(
         feature_loader: OriginalDataFeature, df: pd.DataFrame
-    ) -> Prices:
+    ) -> pd.DataFrame:
         """
-        Preprocesses and enriches raw OHLCV DataFrame with required moving averages,
-        cyclical time features, and returns Prices data structure.
+        Standardizes OHLCV columns and enriches DataFrame with causal market
+        and stationary cyclical time features without mutating feature_loader.
         """
         df_copy = df.copy()
         if "Datetime" not in df_copy.columns:
@@ -153,7 +153,17 @@ class PPO2DataAdapter:
             if t_col not in cleaned.columns:
                 cleaned[t_col] = 0.0
 
-        feature_loader.df = cleaned
+        return cleaned
+
+    @staticmethod
+    def process_df_to_prices(
+        feature_loader: OriginalDataFeature, df: pd.DataFrame
+    ) -> Prices:
+        """
+        Preprocesses and enriches raw OHLCV DataFrame with required moving averages,
+        cyclical time features, and returns Prices data structure.
+        """
+        cleaned = PPO2DataAdapter._enrich_df(feature_loader, df)
         return feature_loader.load_relative(cleaned)
 
     @classmethod
@@ -173,13 +183,13 @@ class PPO2DataAdapter:
         if len(df) <= 360:
             return None
 
-        prices = cls.process_df_to_prices(feature_loader, df)
-        raw_df = feature_loader.df
+        cleaned = cls._enrich_df(feature_loader, df)
+        prices = feature_loader.load_relative(cleaned)
         total_len = len(prices.close)
         if total_len <= bars_count + 1:
             return None
 
-        aligned_df = raw_df.iloc[-total_len:] if len(raw_df) > total_len else raw_df
+        aligned_df = cleaned.iloc[-total_len:] if len(cleaned) > total_len else cleaned
         if "Datetime" in aligned_df.columns:
             datetime_series = aligned_df["Datetime"].astype(str).to_numpy()
         elif "date" in aligned_df.columns:

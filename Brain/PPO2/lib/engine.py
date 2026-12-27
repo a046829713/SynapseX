@@ -412,8 +412,6 @@ class PPO2Engine:
             if prepared is not None:
                 loaded_data[symbol] = prepared
 
-        if hasattr(feature_loader, "df"):
-            feature_loader.df = None
         gc.collect()
 
         self._cached_test_data = loaded_data
