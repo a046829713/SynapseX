@@ -475,9 +475,10 @@ class State_time_step(BasicState):
             sigma_prev=sigma_prev,
         )
         
-        w2_shaping = gain_bonus - loss_step_pen + loss_hold_pen
+        loss_total_pen = loss_step_pen + loss_hold_pen
+        w2_shaping = gain_bonus - loss_total_pen
         self.last_w2_gain_bonus = gain_bonus
-        self.last_w2_loss_penalty = loss_step_pen + loss_hold_pen
+        self.last_w2_loss_penalty = loss_total_pen
         self.last_w2_shaping = w2_shaping
 
         # Advance causal EWMA variance state with current bar close-to-close return for step t+1
