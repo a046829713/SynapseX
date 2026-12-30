@@ -18,12 +18,10 @@ from Brain.Common.grad_diagnostics import (
 from Brain.PPO2.lib.Agent import PPO2Agent
 from Brain.PPO2.lib.annealing import ScalarAnnealer
 from Brain.PPO2.lib.environment import (
-    DEFAULT_PORTFOLIO_PLE_KNOTS,
     TrainingEnv,
     SubprocVecEnv,
-    portfolio_feature_dim_from_knots,
-    validate_ple_knots,
 )
+from Brain.PPO2.lib.thermometer import PLEThermometerEncoder
 from Brain.PPO2.lib.experience import RolloutBuffer
 import torch.nn as nn
 
@@ -294,10 +292,9 @@ class PPO2:
             f"without portfolio leakage, got {self.agent.model.market_embedding.in_features}"
         )
         expected_port_dim = int(self.cfg_training.PORTFOLIO_DIM)
-        ple_knots = validate_ple_knots(
-            getattr(self.cfg_training, "PORTFOLIO_PLE_KNOTS", DEFAULT_PORTFOLIO_PLE_KNOTS)
-        )
-        ple_port_dim = portfolio_feature_dim_from_knots(ple_knots)
+        ple_encoder = PLEThermometerEncoder(self.cfg_training.PORTFOLIO_PLE_KNOTS)
+        ple_knots = ple_encoder.knots
+        ple_port_dim = ple_encoder.portfolio_feature_dim
         assert expected_port_dim == ple_port_dim, (
             f"PORTFOLIO_DIM ({expected_port_dim}) must match "
             f"1 + 3 * (len(PORTFOLIO_PLE_KNOTS) + 1) = {ple_port_dim}"

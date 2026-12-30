@@ -8,11 +8,10 @@ from Brain.Common.DataFeature import Prices
 from Brain.PPO2.lib.Agent import PPO2Agent
 from Brain.PPO2.lib.environment import (
     DEFAULT_PORTFOLIO_DD_SIGMA_SCALE,
-    DEFAULT_PORTFOLIO_PLE_KNOTS,
     DEFAULT_PORTFOLIO_PNL_SIGMA_SCALE,
     State_time_step,
-    validate_ple_knots,
 )
+from Brain.PPO2.lib.thermometer import PLEThermometerEncoder
 
 
 class _SymbolEvalSlot:
@@ -96,6 +95,7 @@ class PPO2Evaluator:
     def __init__(
         self,
         agent: PPO2Agent,
+        portfolio_ple_knots: Sequence[float],
         bars_count: int = 300,
         device: Optional[torch.device] = None,
         deadzone_threshold: float = 0.01,
@@ -113,7 +113,6 @@ class PPO2Evaluator:
         eval_batch_size: int = 64,
         portfolio_pnl_sigma_scale: float = DEFAULT_PORTFOLIO_PNL_SIGMA_SCALE,
         portfolio_dd_sigma_scale: float = DEFAULT_PORTFOLIO_DD_SIGMA_SCALE,
-        portfolio_ple_knots: Sequence[float] = DEFAULT_PORTFOLIO_PLE_KNOTS,
     ):
         self.agent = agent
         self.bars_count = bars_count
@@ -129,7 +128,9 @@ class PPO2Evaluator:
         self.weight_scale = float(weight_scale)
         self.portfolio_pnl_sigma_scale = float(portfolio_pnl_sigma_scale)
         self.portfolio_dd_sigma_scale = float(portfolio_dd_sigma_scale)
-        self.portfolio_ple_knots = validate_ple_knots(portfolio_ple_knots)
+        self.portfolio_ple_knots = PLEThermometerEncoder.validate_knots(
+            portfolio_ple_knots
+        )
         self.episode_steps = episode_steps
         self.test_start_date = test_start_date
         self.test_end_date = test_end_date

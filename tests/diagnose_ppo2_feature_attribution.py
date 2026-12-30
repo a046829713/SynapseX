@@ -38,14 +38,8 @@ if REPO_ROOT not in sys.path:
 
 from Brain.Common.DataFeature import OriginalDataFeature  # noqa: E402
 from Brain.Common.env_components import BasicState  # noqa: E402
-from Brain.PPO2.lib.environment import (  # noqa: E402
-    DEFAULT_PORTFOLIO_PLE_KNOTS,
-    PORTFOLIO_FEATURE_DIM,
-    State_time_step,
-    get_portfolio_feature_names,
-    portfolio_feature_dim_from_knots,
-    validate_ple_knots,
-)
+from Brain.PPO2.lib.environment import State_time_step  # noqa: E402
+from Brain.PPO2.lib.thermometer import PLEThermometerEncoder  # noqa: E402
 from Brain.PPO2.lib.model import MambaContinuousActorCritic  # noqa: E402
 
 # =============================================================================
@@ -113,11 +107,10 @@ def get_state_feature_names(
         return market_names + ["position"]
     if portfolio_dim == 3:
         return market_names + ["position", "unrealized_pnl_z", "trailing_dd_z"]
-    resolved_knots = validate_ple_knots(
-        DEFAULT_PORTFOLIO_PLE_KNOTS if ple_knots is None else ple_knots
-    )
-    if portfolio_dim == portfolio_feature_dim_from_knots(resolved_knots):
-        return market_names + get_portfolio_feature_names(resolved_knots)
+    if ple_knots is not None:
+        ple_encoder = PLEThermometerEncoder(ple_knots)
+        if portfolio_dim == ple_encoder.portfolio_feature_dim:
+            return market_names + ple_encoder.get_portfolio_feature_names()
     return market_names + ["position"] + [f"portfolio_{i}" for i in range(1, portfolio_dim)]
 
 
@@ -146,7 +139,7 @@ def load_model_from_checkpoint(
     else:
         raise ValueError(f"Unrecognized checkpoint format at {full_ckpt_path}")
 
-    portfolio_dim = int(getattr(cfg, "PORTFOLIO_DIM", PORTFOLIO_FEATURE_DIM))
+    portfolio_dim = int(cfg.PORTFOLIO_DIM)
     d_model = len(BasicState.MARKET_FEATURES) + portfolio_dim
     bars_count = int(cfg.BARS_COUNT)
 
@@ -292,9 +285,7 @@ def sample_observation_windows(
             f"TEST_END_DATE ('{test_end_date}') must be > TRAIN_END_DATE ('{cfg.TRAIN_END_DATE}')"
         )
 
-    ple_knots = validate_ple_knots(
-        getattr(cfg, "PORTFOLIO_PLE_KNOTS", DEFAULT_PORTFOLIO_PLE_KNOTS)
-    )
+    ple_knots = PLEThermometerEncoder.validate_knots(cfg.PORTFOLIO_PLE_KNOTS)
     feature_loader = OriginalDataFeature()
     state_encoder = State_time_step(
         bars_count=bars_count,
@@ -1009,9 +1000,7 @@ def run_diagnostics(
         test_end_date=test_end_date,
     )
 
-    ple_knots = validate_ple_knots(
-        getattr(cfg, "PORTFOLIO_PLE_KNOTS", DEFAULT_PORTFOLIO_PLE_KNOTS)
-    )
+    ple_knots = PLEThermometerEncoder.validate_knots(cfg.PORTFOLIO_PLE_KNOTS)
     feature_names = get_state_feature_names(
         ckpt_meta["portfolio_dim"], ple_knots=ple_knots
     )

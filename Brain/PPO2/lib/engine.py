@@ -14,12 +14,8 @@ from gymnasium import spaces
 
 from Brain.Common.DataFeature import OriginalDataFeature, Prices
 from Brain.PPO2.lib.Agent import PPO2Agent
-from Brain.PPO2.lib.environment import (
-    DEFAULT_PORTFOLIO_PLE_KNOTS,
-    State_time_step,
-    portfolio_feature_dim_from_knots,
-    validate_ple_knots,
-)
+from Brain.PPO2.lib.environment import State_time_step
+from Brain.PPO2.lib.thermometer import PLEThermometerEncoder
 from Brain.PPO2.lib.Evaluator import PPO2Evaluator
 
 # Modular sub-components
@@ -93,10 +89,9 @@ class PPO2Engine:
         self.hidden_size = int(self.cfg.HIDDEN_SIZE)
         self.nlayers = int(self.cfg.NLAYERS)
         self.portfolio_dim = int(self.cfg.PORTFOLIO_DIM)
-        self.portfolio_ple_knots = validate_ple_knots(
-            getattr(self.cfg, "PORTFOLIO_PLE_KNOTS", DEFAULT_PORTFOLIO_PLE_KNOTS)
-        )
-        expected_port_dim = portfolio_feature_dim_from_knots(self.portfolio_ple_knots)
+        self.ple_encoder = PLEThermometerEncoder(self.cfg.PORTFOLIO_PLE_KNOTS)
+        self.portfolio_ple_knots = self.ple_encoder.knots
+        expected_port_dim = self.ple_encoder.portfolio_feature_dim
         assert self.portfolio_dim == expected_port_dim, (
             f"PORTFOLIO_DIM ({self.portfolio_dim}) must match "
             f"1 + 3 * (len(PORTFOLIO_PLE_KNOTS) + 1) = {expected_port_dim}"

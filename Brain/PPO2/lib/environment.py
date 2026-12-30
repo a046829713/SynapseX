@@ -6,61 +6,11 @@ from gymnasium import spaces
 from abc import ABC, abstractmethod
 from Brain.Common.env_components import BasicState
 from Brain.Common.DataFeature import Prices, OriginalDataFeature, VOL_FLOOR, VOL_LONG_SPAN
+from Brain.PPO2.lib.thermometer import PLEThermometerEncoder
 
 
-DEFAULT_PORTFOLIO_PLE_KNOTS: Tuple[float, ...] = (2.0, 6.0, 18.0)
 DEFAULT_PORTFOLIO_PNL_SIGMA_SCALE: float = 4.0  # 獎勵塑形專用有界 tanh 閘門尺度（與觀測解耦）
 DEFAULT_PORTFOLIO_DD_SIGMA_SCALE: float = 4.0   # 獎勵塑形專用有界 tanh 閘門尺度（與觀測解耦）
-
-
-def validate_ple_knots(knots: Sequence[float]) -> Tuple[float, ...]:
-    """Validates and normalizes strictly increasing positive finite PLE knots."""
-    knot_tuple = tuple(float(k) for k in knots)
-    assert len(knot_tuple) >= 1, "ple_knots must contain at least one positive knot"
-    prev_k = 0.0
-    for k in knot_tuple:
-        assert np.isfinite(k) and k > prev_k, (
-            f"ple_knots must be strictly increasing positive finite floats, got {knot_tuple}"
-        )
-        prev_k = k
-    return knot_tuple
-
-
-def portfolio_feature_dim_from_knots(
-    ple_knots: Sequence[float] = DEFAULT_PORTFOLIO_PLE_KNOTS,
-) -> int:
-    """Returns 1 (position) + 3 * (len(ple_knots) + 1) PLE portfolio feature dim."""
-    knots = validate_ple_knots(ple_knots)
-    return 1 + 3 * (len(knots) + 1)
-
-
-PORTFOLIO_FEATURE_DIM: int = portfolio_feature_dim_from_knots(
-    DEFAULT_PORTFOLIO_PLE_KNOTS
-)
-
-
-def _format_knot_label(val: float) -> str:
-    return f"{int(val)}" if float(val).is_integer() else f"{val:g}"
-
-
-def get_portfolio_feature_names(
-    ple_knots: Sequence[float] = DEFAULT_PORTFOLIO_PLE_KNOTS,
-) -> List[str]:
-    """Returns ordered semantic names for position + gain/loss/dd PLE channels."""
-    knots = validate_ple_knots(ple_knots)
-    suffixes: List[str] = []
-    prev_label = "0"
-    for k in knots:
-        k_label = _format_knot_label(k)
-        suffixes.append(f"{prev_label}_{k_label}s")
-        prev_label = k_label
-    suffixes.append(f"{prev_label}s_tail")
-    return (
-        ["position"]
-        + [f"pnl_gain_{s}" for s in suffixes]
-        + [f"pnl_loss_{s}" for s in suffixes]
-        + [f"dd_{s}" for s in suffixes]
-    )
 
 
 def compute_causal_ewma_var(
@@ -131,108 +81,6 @@ def compute_portfolio_raw_z(
     return pos, raw_pnl_z, raw_dd_z
 
 
-def encode_ple_thermometer(
-    magnitude: float,
-    ple_knots: Sequence[float] = DEFAULT_PORTFOLIO_PLE_KNOTS,
-) -> List[float]:
-    """
-    以 0 為起點之對數溫度計／分段線性編碼（Log-spaced Thermometer / PLE）＋最外層 Softsign 開放尾桶：
-      - 有限區間 [0->k_0, k_0->k_1, ..., k_{M-2}->k_{M-1}] 依序累加填滿至 [0, 1]；
-      - 開放尾桶 excess / (k_{M-1} + excess) ∈ [0, 1)，於極端大行情下維持多項式慢衰減而不飽和。
-    """
-    knots = validate_ple_knots(ple_knots)
-    m = float(magnitude)
-    assert np.isfinite(m), f"PLE magnitude must be finite, got {magnitude}"
-    if m <= 0.0:
-        return [0.0] * (len(knots) + 1)
-
-    bins: List[float] = []
-    prev_k = 0.0
-    for k in knots:
-        if m <= prev_k:
-            bins.append(0.0)
-        elif m >= k:
-            bins.append(1.0)
-        else:
-            bins.append(float((m - prev_k) / (k - prev_k)))
-        prev_k = k
-
-    last_k = knots[-1]
-    excess = max(0.0, m - last_k)
-    bins.append(float(excess / (last_k + excess)) if excess > 0.0 else 0.0)
-    return bins
-
-
-def encode_portfolio_features(
-    position: float,
-    prev_close: float,
-    avg_entry_price: float,
-    peak_close_price: float,
-    sigma_prev: float,
-    ple_knots: Sequence[float] = DEFAULT_PORTFOLIO_PLE_KNOTS,
-) -> np.ndarray:
-    """
-    編碼嚴格因果、O(1) 有界於 [0, 1]^D 之帳戶觀測狀態向量（以 0 為中心之對數 PLE + 開放尾桶）：
-      [position, pnl_gain_ple..., pnl_loss_ple..., dd_ple...]
-    其中 D = 1 + 3 * (len(ple_knots) + 1)（預設 knots=(2, 6, 18) 時 D = 13）。
-    空倉時嚴格回傳全零向量。
-    """
-    knots = validate_ple_knots(ple_knots)
-    dim = 1 + 3 * (len(knots) + 1)
-    pos, raw_pnl_z, raw_dd_z = compute_portfolio_raw_z(
-        position=position,
-        prev_close=prev_close,
-        avg_entry_price=avg_entry_price,
-        peak_close_price=peak_close_price,
-        sigma_prev=sigma_prev,
-    )
-    if pos <= 0.0:
-        return np.zeros(dim, dtype=np.float32)
-
-    gain_bins = encode_ple_thermometer(max(0.0, raw_pnl_z), knots)
-    loss_bins = encode_ple_thermometer(max(0.0, -raw_pnl_z), knots)
-    dd_bins = encode_ple_thermometer(max(0.0, raw_dd_z), knots)
-    return np.asarray([pos, *gain_bins, *loss_bins, *dd_bins], dtype=np.float32)
-
-
-def encode_reward_pnl_gates(
-    position: float,
-    prev_close: float,
-    avg_entry_price: float,
-    peak_close_price: float,
-    sigma_prev: float,
-    pnl_sigma_scale: float = DEFAULT_PORTFOLIO_PNL_SIGMA_SCALE,
-    dd_sigma_scale: float = DEFAULT_PORTFOLIO_DD_SIGMA_SCALE,
-) -> Tuple[float, float]:
-    """
-    與觀測 PLE 編碼解耦之獎勵塑形專用有界閘門（源自同一因果 raw z-score）：
-      (pnl_gate ∈ (-1, 1), dd_gate ∈ [0, 1))。
-    僅供 State_time_step.step() -> calculate_step_pnl_shaping() 使用，確保獎勵上界與零漏洞性質不變。
-    """
-    pnl_scale = float(pnl_sigma_scale)
-    dd_scale = float(dd_sigma_scale)
-    assert np.isfinite(pnl_scale) and pnl_scale > 0.0, (
-        f"pnl_sigma_scale must be finite and > 0.0, got {pnl_sigma_scale}"
-    )
-    assert np.isfinite(dd_scale) and dd_scale > 0.0, (
-        f"dd_sigma_scale must be finite and > 0.0, got {dd_sigma_scale}"
-    )
-
-    pos, raw_pnl_z, raw_dd_z = compute_portfolio_raw_z(
-        position=position,
-        prev_close=prev_close,
-        avg_entry_price=avg_entry_price,
-        peak_close_price=peak_close_price,
-        sigma_prev=sigma_prev,
-    )
-    if pos <= 0.0:
-        return 0.0, 0.0
-
-    pnl_gate = float(np.tanh(raw_pnl_z / pnl_scale))
-    dd_gate = float(np.tanh(raw_dd_z / dd_scale))
-    return pnl_gate, dd_gate
-
-
 class State_time_step(BasicState):
     def __init__(
         self,
@@ -250,7 +98,7 @@ class State_time_step(BasicState):
         weight_scale: float,
         portfolio_pnl_sigma_scale: float,
         portfolio_dd_sigma_scale: float,
-        portfolio_ple_knots: Sequence[float] = DEFAULT_PORTFOLIO_PLE_KNOTS,
+        portfolio_ple_knots: Sequence[float],
     ):
         super().__init__(
             bars_count=bars_count,
@@ -288,10 +136,9 @@ class State_time_step(BasicState):
         self.rebalance_threshold = rebalance_threshold
         self.portfolio_pnl_sigma_scale = float(portfolio_pnl_sigma_scale)
         self.portfolio_dd_sigma_scale = float(portfolio_dd_sigma_scale)
-        self.portfolio_ple_knots = validate_ple_knots(portfolio_ple_knots)
-        self.portfolio_feature_dim = portfolio_feature_dim_from_knots(
-            self.portfolio_ple_knots
-        )
+        self.ple_encoder = PLEThermometerEncoder(portfolio_ple_knots)
+        self.portfolio_ple_knots = self.ple_encoder.knots
+        self.portfolio_feature_dim = self.ple_encoder.portfolio_feature_dim
         self._vol_alpha = 2.0 / (float(VOL_LONG_SPAN) + 1.0)
         self._ewma_var = float(VOL_FLOOR * VOL_FLOOR)
 
@@ -451,6 +298,81 @@ class State_time_step(BasicState):
 
         return gain_bonus, loss_step_pen, loss_hold_pen
 
+    @staticmethod
+    def encode_reward_pnl_gates(
+        position: float,
+        prev_close: float,
+        avg_entry_price: float,
+        peak_close_price: float,
+        sigma_prev: float,
+        pnl_sigma_scale: float = DEFAULT_PORTFOLIO_PNL_SIGMA_SCALE,
+        dd_sigma_scale: float = DEFAULT_PORTFOLIO_DD_SIGMA_SCALE,
+    ) -> Tuple[float, float]:
+        """
+        與觀測 PLE 編碼解耦之獎勵塑形專用有界閘門（源自同一因果 raw z-score）：
+        (pnl_gate ∈ (-1, 1), dd_gate ∈ [0, 1))。
+        僅供 State_time_step.step() -> calculate_step_pnl_shaping() 使用，確保獎勵上界與零漏洞性質不變。
+        """
+        pnl_scale = float(pnl_sigma_scale)
+        dd_scale = float(dd_sigma_scale)
+        assert np.isfinite(pnl_scale) and pnl_scale > 0.0, (
+            f"pnl_sigma_scale must be finite and > 0.0, got {pnl_sigma_scale}"
+        )
+        assert np.isfinite(dd_scale) and dd_scale > 0.0, (
+            f"dd_sigma_scale must be finite and > 0.0, got {dd_sigma_scale}"
+        )
+
+        pos, raw_pnl_z, raw_dd_z = compute_portfolio_raw_z(
+            position=position,
+            prev_close=prev_close,
+            avg_entry_price=avg_entry_price,
+            peak_close_price=peak_close_price,
+            sigma_prev=sigma_prev,
+        )
+        if pos <= 0.0:
+            return 0.0, 0.0
+
+        pnl_gate = float(np.tanh(raw_pnl_z / pnl_scale))
+        dd_gate = float(np.tanh(raw_dd_z / dd_scale))
+        return pnl_gate, dd_gate
+
+    def encode_portfolio_features(
+        self,
+        position: float,
+        prev_close: float,
+        avg_entry_price: float,
+        peak_close_price: float,
+        sigma_prev: float,
+        ple_knots: Optional[Sequence[float]] = None,
+    ) -> np.ndarray:
+        """
+        編碼嚴格因果、O(1) 有界於 [0, 1]^D 之帳戶觀測狀態向量（以 0 為中心之對數 PLE + 開放尾桶）：
+        [position, pnl_gain_ple..., pnl_loss_ple..., dd_ple...]
+        其中 D = 1 + 3 * (len(ple_knots) + 1)（預設 knots=(2, 6, 18) 時 D = 13）。
+        空倉時嚴格回傳全零向量。
+        """
+        if ple_knots is None:
+            encoder = self.ple_encoder
+        else:
+            knots = PLEThermometerEncoder.validate_knots(ple_knots)
+            encoder = (
+                self.ple_encoder
+                if knots == self.ple_encoder.knots
+                else PLEThermometerEncoder(knots)
+            )
+        pos, raw_pnl_z, raw_dd_z = compute_portfolio_raw_z(
+            position=position,
+            prev_close=prev_close,
+            avg_entry_price=avg_entry_price,
+            peak_close_price=peak_close_price,
+            sigma_prev=sigma_prev,
+        )
+        return encoder.encode_portfolio_z(
+            position=pos,
+            raw_pnl_z=raw_pnl_z,
+            raw_dd_z=raw_dd_z,
+        )
+    
     def step(self, action: float):
         """
         Executes a single continuous Long-Only [0.0, 1.0] market-open rebalance step
@@ -507,7 +429,7 @@ class State_time_step(BasicState):
 
         # Evaluate causal ex-ante sigma_{t-1} & pre-step bounded reward gates BEFORE updating entry/peak
         sigma_prev = self._current_sigma_prev()
-        pnl_z_prev, dd_z_prev = encode_reward_pnl_gates(
+        pnl_z_prev, dd_z_prev = self.encode_reward_pnl_gates(
             position=prev_pos,
             prev_close=safe_prev_close,
             avg_entry_price=self.avg_entry_price,
@@ -533,7 +455,7 @@ class State_time_step(BasicState):
             self.peak_close_price = max(float(self.peak_close_price), close_price)
 
         # Evaluate post-step bounded reward gates using the same ex-ante sigma_{t-1}
-        pnl_z_post, dd_z_post = encode_reward_pnl_gates(
+        pnl_z_post, dd_z_post = self.encode_reward_pnl_gates(
             position=target_pos,
             prev_close=close_price,
             avg_entry_price=self.avg_entry_price,
@@ -594,13 +516,12 @@ class State_time_step(BasicState):
         for idx, field in enumerate(self.info_list):
             data_res[:, idx] = getattr(self._prices, field)[start:end]
 
-        portfolio_vec = encode_portfolio_features(
+        portfolio_vec = self.encode_portfolio_features(
             position=self.position,
             prev_close=self._prev_close,
             avg_entry_price=self.avg_entry_price,
             peak_close_price=self.peak_close_price,
             sigma_prev=self._current_sigma_prev(),
-            ple_knots=self.portfolio_ple_knots,
         )
         p_start = len(self.info_list)
         data_res[:, p_start:] = portfolio_vec  # Broadcast [position, gain_ple, loss_ple, dd_ple] in [0, 1]^D
@@ -700,8 +621,9 @@ class TrainingEnv(BaseTradingEnv):
         )
         self._data_cache = preloaded_data if preloaded_data is not None else {}
 
-        ple_knots = validate_ple_knots(cfg_training.PORTFOLIO_PLE_KNOTS)
-        expected_port_dim = portfolio_feature_dim_from_knots(ple_knots)
+        ple_encoder = PLEThermometerEncoder(cfg_training.PORTFOLIO_PLE_KNOTS)
+        ple_knots = ple_encoder.knots
+        expected_port_dim = ple_encoder.portfolio_feature_dim
         assert int(cfg_training.PORTFOLIO_DIM) == expected_port_dim, (
             f"PORTFOLIO_DIM ({cfg_training.PORTFOLIO_DIM}) must match "
             f"1 + 3 * (len(PORTFOLIO_PLE_KNOTS) + 1) = {expected_port_dim}"

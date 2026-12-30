@@ -5,12 +5,10 @@ import pandas as pd
 from Brain.Common.DataFeature import OriginalDataFeature, Prices
 from Brain.Common.env_components import BasicState
 from Brain.PPO2.lib.environment import (
-    DEFAULT_PORTFOLIO_PLE_KNOTS,
     compute_causal_sigma,
-    encode_portfolio_features,
-    portfolio_feature_dim_from_knots,
-    validate_ple_knots,
+    compute_portfolio_raw_z,
 )
+from Brain.PPO2.lib.thermometer import PLEThermometerEncoder
 
 
 def _safe_nonneg_price(val: Any) -> float:
@@ -232,12 +230,12 @@ class PPO2DataAdapter:
     def extract_latest_obs(
         prices: Prices,
         bars_count: int,
+        ple_knots: Sequence[float],
         position: float = 0.0,
         portfolio_state: Optional[Union[PortfolioState, Dict[str, Any]]] = None,
         current_position: Optional[float] = None,
         avg_entry_price: float = 0.0,
         peak_close_price: float = 0.0,
-        ple_knots: Sequence[float] = DEFAULT_PORTFOLIO_PLE_KNOTS,
     ) -> Dict[str, np.ndarray]:
         """
         Extracts the latest observation window of length bars_count for formal live mode,
@@ -271,8 +269,8 @@ class PPO2DataAdapter:
         end = n_bars
 
         info_list = list(BasicState.MARKET_FEATURES)
-        knots = validate_ple_knots(ple_knots)
-        port_dim = portfolio_feature_dim_from_knots(knots)
+        ple_encoder = PLEThermometerEncoder(ple_knots)
+        port_dim = ple_encoder.portfolio_feature_dim
 
         data_res = np.zeros(
             shape=(bars_count, len(info_list) + port_dim),
@@ -285,13 +283,17 @@ class PPO2DataAdapter:
         window_closes = prices.close[start:end]
         prev_close = float(window_closes[-1])
         sigma_prev = compute_causal_sigma(window_closes)
-        portfolio_vec = encode_portfolio_features(
+        pos_clamped, raw_pnl_z, raw_dd_z = compute_portfolio_raw_z(
             position=pos,
             prev_close=prev_close,
             avg_entry_price=entry_price,
             peak_close_price=peak_price,
             sigma_prev=sigma_prev,
-            ple_knots=knots,
+        )
+        portfolio_vec = ple_encoder.encode_portfolio_z(
+            position=pos_clamped,
+            raw_pnl_z=raw_pnl_z,
+            raw_dd_z=raw_dd_z,
         )
 
         p_start = len(info_list)
