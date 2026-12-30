@@ -4,7 +4,9 @@ description: >-
   Use this skill whenever the user discusses specifications (spec), new features, bug fixes,
   or architectural refactoring before making code edits. Enforces a strict 4-phase alignment
   protocol (1. Background, 2. Scope, 3. CheckList, 4. Valid) and categorizes specs into
-  spec/bugfix/*.md or spec/feature/*.md before code changes are permitted.
+  spec/bugfix/*.md or spec/feature/*.md before code changes are permitted. Exception: if the
+  user explicitly says "請直接改動", bypass the spec workflow and modify code directly for
+  user code review.
 ---
 
 # Spec-First Development Workflow Skill
@@ -16,12 +18,21 @@ This skill enforces a disciplined, specification-driven development workflow. It
 ## 🛑 Strict Gatekeeper Rule: Zero Code Modification Before Approval
 
 > [!CAUTION]
-> **HARD GATE**: The agent is **STRICTLY PROHIBITED** from modifying, creating, or deleting codebase source files (e.g., using `replace_file_content` or `write_to_file` on code) or running mutating commands until:
+> **HARD GATE**: Unless the **Direct Edit Bypass** below is explicitly triggered by the user, the agent is **STRICTLY PROHIBITED** from modifying, creating, or deleting codebase source files (e.g., using `edit_file`, `write_file`, `replace_file_content`, or `write_to_file` on code) or running mutating commands until:
 > 1. All 4 phases (**Background**, **Scope**, **CheckList**, **Valid**) have been thoroughly discussed and confirmed with the user.
 > 2. The task is categorized as either a **Bug Fix** or a **Feature**, and a formal specification document has been created under:
 >    - `spec/bugfix/<spec_name>.md` (for bug fixes, logic corrections, and error patches)
 >    - `spec/feature/<spec_name>.md` (for new features, algorithmic enhancements, and capabilities)
 > 3. The user has reviewed the specification file and explicitly granted approval (e.g., "Approved", "確認", "可以開始修改", "Proceed").
+
+### ⚡ Direct Edit Bypass (直接改動例外規則)
+
+> [!IMPORTANT]
+> **TRIGGER PHRASE**: Whenever the user explicitly says **「請直接改動」**, bypass the Spec-First workflow for that request:
+> 1. **Skip Spec Workflow**: Do **NOT** run the 4-phase Spec Alignment Protocol (Background / Scope / CheckList / Valid) and do **NOT** create or wait for approval on a spec document under `spec/bugfix/` or `spec/feature/`.
+> 2. **Proceed Directly to Code Changes**: Directly inspect the relevant files and apply the requested code modifications.
+> 3. **Handoff for Direct Code Review**: After applying the edits (and running necessary empirical verification via `../bin/python` per `.agents/rules/rules.md`), provide a clear summary of modified files and key changes so the user can perform **direct code review**.
+> 4. **Scope**: This bypass only applies when the user explicitly states「請直接改動」; otherwise, the default Spec-First workflow remains strictly enforced.
 
 ---
 
@@ -31,13 +42,16 @@ When discussing a problem, feature, or bug fix with the user, structure the disc
 
 ```mermaid
 graph TD
-    A["1. Background<br/>(動機、痛點、根因分析)"] --> B["2. Scope<br/>(改動邊界、In/Out-of-Scope)"]
+    Start{"User says「請直接改動」?"}
+    Start -- "Yes (Direct Edit Bypass)" --> G["Execute Implementation & Verify<br/>(User Direct Code Review)"]
+    Start -- "No (Default Spec-First)" --> A["1. Background<br/>(動機、痛點、根因分析)"]
+    A --> B["2. Scope<br/>(改動邊界、In/Out-of-Scope)"]
     B --> C["3. CheckList<br/>(逐步實作與代碼清單)"]
     C --> D["4. Valid<br/>(驗證計畫與測試指令)"]
     D --> E["Categorize & Generate Spec<br/>(spec/bugfix/*.md or spec/feature/*.md)"]
     E --> F{"User Explicit Approval?"}
     F -- "No / Revisions Needed" --> A
-    F -- "Approved" --> G["Execute Implementation & Verify"]
+    F -- "Approved" --> G
 ```
 
 

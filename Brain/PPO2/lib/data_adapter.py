@@ -1,15 +1,15 @@
 from dataclasses import dataclass
-from typing import Optional, Dict, Any, Tuple, Union
+from typing import Optional, Dict, Any, Tuple, Union, Sequence
 import numpy as np
 import pandas as pd
 from Brain.Common.DataFeature import OriginalDataFeature, Prices
 from Brain.Common.env_components import BasicState
 from Brain.PPO2.lib.environment import (
-    DEFAULT_PORTFOLIO_DD_SIGMA_SCALE,
-    DEFAULT_PORTFOLIO_PNL_SIGMA_SCALE,
-    PORTFOLIO_FEATURE_DIM,
+    DEFAULT_PORTFOLIO_PLE_KNOTS,
     compute_causal_sigma,
     encode_portfolio_features,
+    portfolio_feature_dim_from_knots,
+    validate_ple_knots,
 )
 
 
@@ -237,12 +237,11 @@ class PPO2DataAdapter:
         current_position: Optional[float] = None,
         avg_entry_price: float = 0.0,
         peak_close_price: float = 0.0,
-        pnl_sigma_scale: float = DEFAULT_PORTFOLIO_PNL_SIGMA_SCALE,
-        dd_sigma_scale: float = DEFAULT_PORTFOLIO_DD_SIGMA_SCALE,
+        ple_knots: Sequence[float] = DEFAULT_PORTFOLIO_PLE_KNOTS,
     ) -> Dict[str, np.ndarray]:
         """
         Extracts the latest observation window of length bars_count for formal live mode,
-        matching State_time_step.encode() bit-for-bit across 13 market + 3 portfolio features.
+        matching State_time_step.encode() bit-for-bit across 13 market + PLE portfolio features.
         """
         if isinstance(portfolio_state, PortfolioState):
             pos = float(portfolio_state.position)
@@ -272,9 +271,11 @@ class PPO2DataAdapter:
         end = n_bars
 
         info_list = list(BasicState.MARKET_FEATURES)
+        knots = validate_ple_knots(ple_knots)
+        port_dim = portfolio_feature_dim_from_knots(knots)
 
         data_res = np.zeros(
-            shape=(bars_count, len(info_list) + PORTFOLIO_FEATURE_DIM),
+            shape=(bars_count, len(info_list) + port_dim),
             dtype=np.float32,
         )
 
@@ -284,19 +285,16 @@ class PPO2DataAdapter:
         window_closes = prices.close[start:end]
         prev_close = float(window_closes[-1])
         sigma_prev = compute_causal_sigma(window_closes)
-        pos_enc, pnl_z, dd_z = encode_portfolio_features(
+        portfolio_vec = encode_portfolio_features(
             position=pos,
             prev_close=prev_close,
             avg_entry_price=entry_price,
             peak_close_price=peak_price,
             sigma_prev=sigma_prev,
-            pnl_sigma_scale=pnl_sigma_scale,
-            dd_sigma_scale=dd_sigma_scale,
+            ple_knots=knots,
         )
 
         p_start = len(info_list)
-        data_res[:, p_start] = pos_enc  # Position ratio in [0, 1]
-        data_res[:, p_start + 1] = pnl_z  # Normalized unrealized profit and loss z-score in (-1, 1)
-        data_res[:, p_start + 2] = dd_z  # Normalized trailing drawdown z-score in [0, 1)
+        data_res[:, p_start:] = portfolio_vec
 
         return {"states": data_res}

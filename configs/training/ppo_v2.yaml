@@ -57,9 +57,10 @@ ADV_NORM_STD_FLOOR: 0.50
 # Model Architecture (Mamba2 Continuous Actor-Critic)
 HIDDEN_SIZE: 256
 NLAYERS: 4
-PORTFOLIO_DIM: 3
-PORTFOLIO_PNL_SIGMA_SCALE: 4.0
-PORTFOLIO_DD_SIGMA_SCALE: 4.0
+PORTFOLIO_DIM: 13
+PORTFOLIO_PLE_KNOTS: [2.0, 6.0, 18.0]  # 觀測用對數溫度計刻度 (單棒 σ 倍數) + 最外層 Softsign 開放尾桶
+PORTFOLIO_PNL_SIGMA_SCALE: 4.0         # 獎勵塑形專用有界 tanh 閘門尺度 (與觀測編碼解耦)
+PORTFOLIO_DD_SIGMA_SCALE: 4.0          # 獎勵塑形專用有界 tanh 閘門尺度 (與觀測編碼解耦)
 
 # SSM / Mamba2 Configuration
 SSM_CFG:

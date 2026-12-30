@@ -38,7 +38,14 @@ if REPO_ROOT not in sys.path:
 
 from Brain.Common.DataFeature import OriginalDataFeature  # noqa: E402
 from Brain.Common.env_components import BasicState  # noqa: E402
-from Brain.PPO2.lib.environment import State_time_step  # noqa: E402
+from Brain.PPO2.lib.environment import (  # noqa: E402
+    DEFAULT_PORTFOLIO_PLE_KNOTS,
+    PORTFOLIO_FEATURE_DIM,
+    State_time_step,
+    get_portfolio_feature_names,
+    portfolio_feature_dim_from_knots,
+    validate_ple_knots,
+)
 from Brain.PPO2.lib.model import MambaContinuousActorCritic  # noqa: E402
 
 # =============================================================================
@@ -93,7 +100,10 @@ def resolve_device(device_spec: str) -> torch.device:
     return torch.device(spec)
 
 
-def get_state_feature_names(portfolio_dim: int) -> List[str]:
+def get_state_feature_names(
+    portfolio_dim: int,
+    ple_knots: Optional[Sequence[float]] = None,
+) -> List[str]:
     """Builds ordered feature names for states tensor (market + portfolio channels)."""
     assert portfolio_dim >= 0, f"portfolio_dim must be >= 0, got {portfolio_dim}"
     market_names = list(BasicState.MARKET_FEATURES)
@@ -103,6 +113,11 @@ def get_state_feature_names(portfolio_dim: int) -> List[str]:
         return market_names + ["position"]
     if portfolio_dim == 3:
         return market_names + ["position", "unrealized_pnl_z", "trailing_dd_z"]
+    resolved_knots = validate_ple_knots(
+        DEFAULT_PORTFOLIO_PLE_KNOTS if ple_knots is None else ple_knots
+    )
+    if portfolio_dim == portfolio_feature_dim_from_knots(resolved_knots):
+        return market_names + get_portfolio_feature_names(resolved_knots)
     return market_names + ["position"] + [f"portfolio_{i}" for i in range(1, portfolio_dim)]
 
 
@@ -131,7 +146,7 @@ def load_model_from_checkpoint(
     else:
         raise ValueError(f"Unrecognized checkpoint format at {full_ckpt_path}")
 
-    portfolio_dim = int(getattr(cfg, "PORTFOLIO_DIM", 3))
+    portfolio_dim = int(getattr(cfg, "PORTFOLIO_DIM", PORTFOLIO_FEATURE_DIM))
     d_model = len(BasicState.MARKET_FEATURES) + portfolio_dim
     bars_count = int(cfg.BARS_COUNT)
 
@@ -277,6 +292,9 @@ def sample_observation_windows(
             f"TEST_END_DATE ('{test_end_date}') must be > TRAIN_END_DATE ('{cfg.TRAIN_END_DATE}')"
         )
 
+    ple_knots = validate_ple_knots(
+        getattr(cfg, "PORTFOLIO_PLE_KNOTS", DEFAULT_PORTFOLIO_PLE_KNOTS)
+    )
     feature_loader = OriginalDataFeature()
     state_encoder = State_time_step(
         bars_count=bars_count,
@@ -293,6 +311,7 @@ def sample_observation_windows(
         weight_scale=float(cfg.WEIGHT_SCALE),
         portfolio_pnl_sigma_scale=float(getattr(cfg, "PORTFOLIO_PNL_SIGMA_SCALE", 4.0)),
         portfolio_dd_sigma_scale=float(getattr(cfg, "PORTFOLIO_DD_SIGMA_SCALE", 4.0)),
+        portfolio_ple_knots=ple_knots,
     )
 
     states_list: List[np.ndarray] = []
@@ -365,8 +384,8 @@ def sample_observation_windows(
 
             if state_encoder.position > 0.0:
                 # Synthesize strictly causal holding history over [entry_idx, off_int - 1]
-                # so unrealized_pnl_z and trailing_dd_z have realistic variance on open probes.
-                max_hold = min(48, off_int)
+                # (up to 192 bars = 4 days) so multi-day PLE bins and drawdown bins have realistic variance.
+                max_hold = min(192, off_int)
                 hold_bars = int(rng.integers(1, max(2, max_hold + 1)))
                 entry_idx = off_int - hold_bars
                 entry_open = max(float(prices.open[entry_idx]), 1e-8)
@@ -990,7 +1009,12 @@ def run_diagnostics(
         test_end_date=test_end_date,
     )
 
-    feature_names = get_state_feature_names(ckpt_meta["portfolio_dim"])
+    ple_knots = validate_ple_knots(
+        getattr(cfg, "PORTFOLIO_PLE_KNOTS", DEFAULT_PORTFOLIO_PLE_KNOTS)
+    )
+    feature_names = get_state_feature_names(
+        ckpt_meta["portfolio_dim"], ple_knots=ple_knots
+    )
 
     grad_pack = compute_input_gradients(
         model=model,

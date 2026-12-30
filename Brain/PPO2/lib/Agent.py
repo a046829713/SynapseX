@@ -18,7 +18,7 @@ class PPO2Agent:
         hidden_size: int = 96,
         nlayers: int = 2,
         init_log_std: float = 0.0,
-        portfolio_dim: int = 3,
+        portfolio_dim: int = 13,
         ssm_cfg: Optional[dict] = None,
         moe_cfg: Optional[dict] = None,
         log_std_min: float = -5.0,

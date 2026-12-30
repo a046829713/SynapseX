@@ -14,7 +14,12 @@ from gymnasium import spaces
 
 from Brain.Common.DataFeature import OriginalDataFeature, Prices
 from Brain.PPO2.lib.Agent import PPO2Agent
-from Brain.PPO2.lib.environment import State_time_step
+from Brain.PPO2.lib.environment import (
+    DEFAULT_PORTFOLIO_PLE_KNOTS,
+    State_time_step,
+    portfolio_feature_dim_from_knots,
+    validate_ple_knots,
+)
 from Brain.PPO2.lib.Evaluator import PPO2Evaluator
 
 # Modular sub-components
@@ -88,6 +93,14 @@ class PPO2Engine:
         self.hidden_size = int(self.cfg.HIDDEN_SIZE)
         self.nlayers = int(self.cfg.NLAYERS)
         self.portfolio_dim = int(self.cfg.PORTFOLIO_DIM)
+        self.portfolio_ple_knots = validate_ple_knots(
+            getattr(self.cfg, "PORTFOLIO_PLE_KNOTS", DEFAULT_PORTFOLIO_PLE_KNOTS)
+        )
+        expected_port_dim = portfolio_feature_dim_from_knots(self.portfolio_ple_knots)
+        assert self.portfolio_dim == expected_port_dim, (
+            f"PORTFOLIO_DIM ({self.portfolio_dim}) must match "
+            f"1 + 3 * (len(PORTFOLIO_PLE_KNOTS) + 1) = {expected_port_dim}"
+        )
         self.portfolio_pnl_sigma_scale = float(self.cfg.PORTFOLIO_PNL_SIGMA_SCALE)
         self.portfolio_dd_sigma_scale = float(self.cfg.PORTFOLIO_DD_SIGMA_SCALE)
         self.w1_step_return = float(self.cfg.W1_STEP_RETURN)
@@ -209,8 +222,7 @@ class PPO2Engine:
             position=position,
             portfolio_state=portfolio_state,
             current_position=current_position,
-            pnl_sigma_scale=self.portfolio_pnl_sigma_scale,
-            dd_sigma_scale=self.portfolio_dd_sigma_scale,
+            ple_knots=self.portfolio_ple_knots,
         )
 
     def _resolve_symbol_portfolio_state(
@@ -324,6 +336,7 @@ class PPO2Engine:
             weight_scale=self.weight_scale,
             portfolio_pnl_sigma_scale=self.portfolio_pnl_sigma_scale,
             portfolio_dd_sigma_scale=self.portfolio_dd_sigma_scale,
+            portfolio_ple_knots=self.portfolio_ple_knots,
         )
         ob_space = spaces.Dict({
             "states": spaces.Box(
@@ -517,6 +530,7 @@ class PPO2Engine:
             eval_batch_size=self.eval_batch_size,
             portfolio_pnl_sigma_scale=self.portfolio_pnl_sigma_scale,
             portfolio_dd_sigma_scale=self.portfolio_dd_sigma_scale,
+            portfolio_ple_knots=self.portfolio_ple_knots,
         )
 
         os.makedirs(model_output_dir, exist_ok=True)
@@ -734,6 +748,7 @@ class PPO2Engine:
             eval_batch_size=self.eval_batch_size,
             portfolio_pnl_sigma_scale=self.portfolio_pnl_sigma_scale,
             portfolio_dd_sigma_scale=self.portfolio_dd_sigma_scale,
+            portfolio_ple_knots=self.portfolio_ple_knots,
         )
 
         symbols = list(symbol_obs_map.keys())
@@ -790,6 +805,7 @@ class PPO2Engine:
                 eval_batch_size=self.eval_batch_size,
                 portfolio_pnl_sigma_scale=self.portfolio_pnl_sigma_scale,
                 portfolio_dd_sigma_scale=self.portfolio_dd_sigma_scale,
+                portfolio_ple_knots=self.portfolio_ple_knots,
             )
             raw_acts = evaluator.evaluate_batch_step(
                 batch_obs=batch_obs, apply_deadzone=False, prev_positions=prev_positions

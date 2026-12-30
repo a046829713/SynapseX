@@ -1,5 +1,5 @@
 import multiprocessing as mp
-from typing import Optional, List, Dict, Callable, Tuple
+from typing import Optional, List, Dict, Callable, Tuple, Sequence
 import numpy as np
 import gymnasium as gym
 from gymnasium import spaces
@@ -8,9 +8,59 @@ from Brain.Common.env_components import BasicState
 from Brain.Common.DataFeature import Prices, OriginalDataFeature, VOL_FLOOR, VOL_LONG_SPAN
 
 
-PORTFOLIO_FEATURE_DIM: int = 3
-DEFAULT_PORTFOLIO_PNL_SIGMA_SCALE: float = 4.0
-DEFAULT_PORTFOLIO_DD_SIGMA_SCALE: float = 4.0
+DEFAULT_PORTFOLIO_PLE_KNOTS: Tuple[float, ...] = (2.0, 6.0, 18.0)
+DEFAULT_PORTFOLIO_PNL_SIGMA_SCALE: float = 4.0  # 獎勵塑形專用有界 tanh 閘門尺度（與觀測解耦）
+DEFAULT_PORTFOLIO_DD_SIGMA_SCALE: float = 4.0   # 獎勵塑形專用有界 tanh 閘門尺度（與觀測解耦）
+
+
+def validate_ple_knots(knots: Sequence[float]) -> Tuple[float, ...]:
+    """Validates and normalizes strictly increasing positive finite PLE knots."""
+    knot_tuple = tuple(float(k) for k in knots)
+    assert len(knot_tuple) >= 1, "ple_knots must contain at least one positive knot"
+    prev_k = 0.0
+    for k in knot_tuple:
+        assert np.isfinite(k) and k > prev_k, (
+            f"ple_knots must be strictly increasing positive finite floats, got {knot_tuple}"
+        )
+        prev_k = k
+    return knot_tuple
+
+
+def portfolio_feature_dim_from_knots(
+    ple_knots: Sequence[float] = DEFAULT_PORTFOLIO_PLE_KNOTS,
+) -> int:
+    """Returns 1 (position) + 3 * (len(ple_knots) + 1) PLE portfolio feature dim."""
+    knots = validate_ple_knots(ple_knots)
+    return 1 + 3 * (len(knots) + 1)
+
+
+PORTFOLIO_FEATURE_DIM: int = portfolio_feature_dim_from_knots(
+    DEFAULT_PORTFOLIO_PLE_KNOTS
+)
+
+
+def _format_knot_label(val: float) -> str:
+    return f"{int(val)}" if float(val).is_integer() else f"{val:g}"
+
+
+def get_portfolio_feature_names(
+    ple_knots: Sequence[float] = DEFAULT_PORTFOLIO_PLE_KNOTS,
+) -> List[str]:
+    """Returns ordered semantic names for position + gain/loss/dd PLE channels."""
+    knots = validate_ple_knots(ple_knots)
+    suffixes: List[str] = []
+    prev_label = "0"
+    for k in knots:
+        k_label = _format_knot_label(k)
+        suffixes.append(f"{prev_label}_{k_label}s")
+        prev_label = k_label
+    suffixes.append(f"{prev_label}s_tail")
+    return (
+        ["position"]
+        + [f"pnl_gain_{s}" for s in suffixes]
+        + [f"pnl_loss_{s}" for s in suffixes]
+        + [f"dd_{s}" for s in suffixes]
+    )
 
 
 def compute_causal_ewma_var(
@@ -40,7 +90,112 @@ def compute_causal_sigma(
     return max(float(np.sqrt(max(ewma_var, 0.0))), float(VOL_FLOOR))
 
 
+def compute_portfolio_raw_z(
+    position: float,
+    prev_close: float,
+    avg_entry_price: float,
+    peak_close_price: float,
+    sigma_prev: float,
+) -> Tuple[float, float, float]:
+    """
+    計算嚴格因果、經事前單棒波動率標準化之原始無量綱帳戶狀態（觀測與獎勵共用單一真相來源）：
+      (position ∈ [0, 1], raw_pnl_z ∈ R, raw_dd_z >= 0)。
+    空倉（position <= 0.0）時嚴格回傳 (0.0, 0.0, 0.0)。
+    """
+    pos = float(np.clip(float(position), 0.0, 1.0))
+    if pos <= 0.0:
+        return 0.0, 0.0, 0.0
+
+    safe_close = max(float(prev_close), 1e-8)  # 防止除以零或對數異常的前期收盤價下限保護
+    safe_sigma = max(float(sigma_prev), float(VOL_FLOOR))  # 事前因果波動度標準差（下限為 VOL_FLOOR）
+    assert np.isfinite(safe_sigma) and safe_sigma > 0.0, (
+        f"Invalid causal sigma_prev: {sigma_prev}"
+    )
+
+    if avg_entry_price > 0.0:
+        unrl_log_ret = float(
+            np.log(safe_close / max(float(avg_entry_price), 1e-8))
+        )  # 相對於平均進場成本價的未實現對數報酬率
+        raw_pnl_z = float(unrl_log_ret / safe_sigma)
+    else:
+        raw_pnl_z = 0.0
+
+    if peak_close_price > 0.0:
+        dd_log = max(
+            0.0, float(np.log(max(float(peak_close_price), 1e-8) / safe_close))
+        )  # 相對於持倉期間最高收盤價的對數回撤幅度
+        raw_dd_z = float(dd_log / safe_sigma)
+    else:
+        raw_dd_z = 0.0
+
+    return pos, raw_pnl_z, raw_dd_z
+
+
+def encode_ple_thermometer(
+    magnitude: float,
+    ple_knots: Sequence[float] = DEFAULT_PORTFOLIO_PLE_KNOTS,
+) -> List[float]:
+    """
+    以 0 為起點之對數溫度計／分段線性編碼（Log-spaced Thermometer / PLE）＋最外層 Softsign 開放尾桶：
+      - 有限區間 [0->k_0, k_0->k_1, ..., k_{M-2}->k_{M-1}] 依序累加填滿至 [0, 1]；
+      - 開放尾桶 excess / (k_{M-1} + excess) ∈ [0, 1)，於極端大行情下維持多項式慢衰減而不飽和。
+    """
+    knots = validate_ple_knots(ple_knots)
+    m = float(magnitude)
+    assert np.isfinite(m), f"PLE magnitude must be finite, got {magnitude}"
+    if m <= 0.0:
+        return [0.0] * (len(knots) + 1)
+
+    bins: List[float] = []
+    prev_k = 0.0
+    for k in knots:
+        if m <= prev_k:
+            bins.append(0.0)
+        elif m >= k:
+            bins.append(1.0)
+        else:
+            bins.append(float((m - prev_k) / (k - prev_k)))
+        prev_k = k
+
+    last_k = knots[-1]
+    excess = max(0.0, m - last_k)
+    bins.append(float(excess / (last_k + excess)) if excess > 0.0 else 0.0)
+    return bins
+
+
 def encode_portfolio_features(
+    position: float,
+    prev_close: float,
+    avg_entry_price: float,
+    peak_close_price: float,
+    sigma_prev: float,
+    ple_knots: Sequence[float] = DEFAULT_PORTFOLIO_PLE_KNOTS,
+) -> np.ndarray:
+    """
+    編碼嚴格因果、O(1) 有界於 [0, 1]^D 之帳戶觀測狀態向量（以 0 為中心之對數 PLE + 開放尾桶）：
+      [position, pnl_gain_ple..., pnl_loss_ple..., dd_ple...]
+    其中 D = 1 + 3 * (len(ple_knots) + 1)（預設 knots=(2, 6, 18) 時 D = 13）。
+    空倉時嚴格回傳全零向量。
+    """
+    knots = validate_ple_knots(ple_knots)
+    dim = 1 + 3 * (len(knots) + 1)
+    pos, raw_pnl_z, raw_dd_z = compute_portfolio_raw_z(
+        position=position,
+        prev_close=prev_close,
+        avg_entry_price=avg_entry_price,
+        peak_close_price=peak_close_price,
+        sigma_prev=sigma_prev,
+    )
+    if pos <= 0.0:
+        return np.zeros(dim, dtype=np.float32)
+
+    gain_bins = encode_ple_thermometer(max(0.0, raw_pnl_z), knots)
+    loss_bins = encode_ple_thermometer(max(0.0, -raw_pnl_z), knots)
+    dd_bins = encode_ple_thermometer(max(0.0, raw_dd_z), knots)
+    return np.asarray([pos, *gain_bins, *loss_bins, *dd_bins], dtype=np.float32)
+
+
+def encode_reward_pnl_gates(
     position: float,
     prev_close: float,
     avg_entry_price: float,
@@ -48,22 +203,14 @@ def encode_portfolio_features(
     sigma_prev: float,
     pnl_sigma_scale: float = DEFAULT_PORTFOLIO_PNL_SIGMA_SCALE,
     dd_sigma_scale: float = DEFAULT_PORTFOLIO_DD_SIGMA_SCALE,
-) -> Tuple[float, float, float]:
+) -> Tuple[float, float]:
     """
-    Encodes strictly causal, volatility-normalized, O(1)-bounded 3D portfolio state:
-      [position in [0, 1], unrealized_pnl_z in (-1, 1), trailing_dd_z in [0, 1)].
+    與觀測 PLE 編碼解耦之獎勵塑形專用有界閘門（源自同一因果 raw z-score）：
+      (pnl_gate ∈ (-1, 1), dd_gate ∈ [0, 1))。
+    僅供 State_time_step.step() -> calculate_step_pnl_shaping() 使用，確保獎勵上界與零漏洞性質不變。
     """
-    pos = float(np.clip(position, 0.0, 1.0))  # Clipped position ratio in [0, 1]
-    if pos <= 0.0:
-        return 0.0, 0.0, 0.0
-
-    safe_close = max(float(prev_close), 1e-8)
-    safe_sigma = max(float(sigma_prev), float(VOL_FLOOR))  # Previous causal volatility standard deviation (floored at VOL_FLOOR)
-    assert np.isfinite(safe_sigma) and safe_sigma > 0.0, (
-        f"Invalid causal sigma_prev: {sigma_prev}"
-    )
-    pnl_scale = float(pnl_sigma_scale)  # Volatility standard deviation scale factor for unrealized profit and loss
-    dd_scale = float(dd_sigma_scale)  # Volatility standard deviation scale factor for trailing drawdown
+    pnl_scale = float(pnl_sigma_scale)
+    dd_scale = float(dd_sigma_scale)
     assert np.isfinite(pnl_scale) and pnl_scale > 0.0, (
         f"pnl_sigma_scale must be finite and > 0.0, got {pnl_sigma_scale}"
     )
@@ -71,19 +218,19 @@ def encode_portfolio_features(
         f"dd_sigma_scale must be finite and > 0.0, got {dd_sigma_scale}"
     )
 
-    if avg_entry_price > 0.0:
-        unrl_log_ret = float(np.log(safe_close / max(float(avg_entry_price), 1e-8)))  # Unrealized logarithmic return from average entry price
-        pnl_z = float(np.tanh(unrl_log_ret / (pnl_scale * safe_sigma)))  # Volatility-normalized unrealized profit and loss z-score compressed by tanh into (-1, 1)
-    else:
-        pnl_z = 0.0
+    pos, raw_pnl_z, raw_dd_z = compute_portfolio_raw_z(
+        position=position,
+        prev_close=prev_close,
+        avg_entry_price=avg_entry_price,
+        peak_close_price=peak_close_price,
+        sigma_prev=sigma_prev,
+    )
+    if pos <= 0.0:
+        return 0.0, 0.0
 
-    if peak_close_price > 0.0:
-        dd_log = max(0.0, float(np.log(max(float(peak_close_price), 1e-8) / safe_close)))  # Logarithmic drawdown from peak close price
-        dd_z = float(np.tanh(dd_log / (dd_scale * safe_sigma)))  # Volatility-normalized trailing drawdown z-score compressed by tanh into [0, 1)
-    else:
-        dd_z = 0.0
-
-    return pos, pnl_z, dd_z
+    pnl_gate = float(np.tanh(raw_pnl_z / pnl_scale))
+    dd_gate = float(np.tanh(raw_dd_z / dd_scale))
+    return pnl_gate, dd_gate
 
 
 class State_time_step(BasicState):
@@ -103,6 +250,7 @@ class State_time_step(BasicState):
         weight_scale: float,
         portfolio_pnl_sigma_scale: float,
         portfolio_dd_sigma_scale: float,
+        portfolio_ple_knots: Sequence[float] = DEFAULT_PORTFOLIO_PLE_KNOTS,
     ):
         super().__init__(
             bars_count=bars_count,
@@ -140,6 +288,10 @@ class State_time_step(BasicState):
         self.rebalance_threshold = rebalance_threshold
         self.portfolio_pnl_sigma_scale = float(portfolio_pnl_sigma_scale)
         self.portfolio_dd_sigma_scale = float(portfolio_dd_sigma_scale)
+        self.portfolio_ple_knots = validate_ple_knots(portfolio_ple_knots)
+        self.portfolio_feature_dim = portfolio_feature_dim_from_knots(
+            self.portfolio_ple_knots
+        )
         self._vol_alpha = 2.0 / (float(VOL_LONG_SPAN) + 1.0)
         self._ewma_var = float(VOL_FLOOR * VOL_FLOOR)
 
@@ -192,7 +344,7 @@ class State_time_step(BasicState):
         self.default_slippage = val
 
     def getStateShape(self):
-        return self.bars_count, len(self.info_list) + PORTFOLIO_FEATURE_DIM
+        return self.bars_count, len(self.info_list) + self.portfolio_feature_dim
 
     def _init_causal_ewma_var(self) -> float:
         """
@@ -243,34 +395,39 @@ class State_time_step(BasicState):
         sigma_prev: float,
     ) -> Tuple[float, float, float]:
         """
-        Unified asymmetric PnL-modulated reward shaping in linear return units:
-          - Flat / exit (target_pos <= 0): returns (0.0, 0.0, 0.0).
-          - Profit zone (pnl_z_prev > 0):
+        統一非對稱損益（PnL）調變獎勵塑形（以線性報酬率為單位）：
+          - 空倉 / 平倉離場（target_pos <= 0）：直接回傳 (0.0, 0.0, 0.0)。
+          - 獲利區間（pnl_z_prev > 0）：
               gain_bonus = w2_gain * pnl_z_prev * gross_p_return
-              (signed: larger profit amplifies upside; give-back clawed back symmetrically -> zero chop exploit).
-          - Loss zone incremental drop (pnl_z_prev < 0 and gross_p_return < 0):
+              （具正負號：帳面獲利越大時放大續漲獎勵；若發生獲利回吐則對稱扣回，杜絕盤整震盪刷分漏洞）。
+          - 虧損區間續跌增量懲罰（pnl_z_prev < 0 且 gross_p_return < 0）：
               loss_step_pen = w2_loss * target_pos * d_prev^2 * (-gross_p_return)
-              where d_prev = max(-pnl_z_prev, dd_z_prev); zero bonus on underwater bounces.
-          - Loss zone per-bar carrying bleed (pnl_z_post < 0):
+              其中 d_prev = max(-pnl_z_prev, dd_z_prev)；虧損水下反彈不給予任何獎勵。
+          - 虧損區間逐根 K 棒持倉失血懲罰（pnl_z_post < 0）：
               loss_hold_pen = w2_hold * target_pos^2 * d_post^2 * sigma_prev
-              where d_post = max(-pnl_z_post, dd_z_post); stops immediately on flat exit.
+              其中 d_post = max(-pnl_z_post, dd_z_post)；平倉歸零後立即停止扣分。
         """
+        # 空倉或平倉離場時不施加任何塑形獎懲，直接歸零
         if target_pos <= 0.0:
             return 0.0, 0.0, 0.0
 
+        # 確保事前因果波動度標準差不低於下限 VOL_FLOOR 且為有限正值
         safe_sigma = max(float(sigma_prev), float(VOL_FLOOR))
         assert np.isfinite(safe_sigma) and safe_sigma > 0.0, (
             f"Invalid causal sigma_prev: {sigma_prev}"
         )
 
+        # 取得非對稱損益塑形的各項權重係數
         w2_gain = self.weights["w2_gain_ratio"]
         w2_loss = self.weights["w2_loss_ratio"]
         w2_hold = self.weights["w2_loss_hold_ratio"]
 
+        # 1. 獲利區間（事前未實現損益為正）：依獲利深度放大單步毛報酬（上漲加分、回吐對稱扣回）
         gain_bonus = 0.0
         if w2_gain > 0.0 and pnl_z_prev > 0.0:
             gain_bonus = float(w2_gain * float(pnl_z_prev) * float(gross_p_return))
 
+        # 2. 虧損區間續跌（事前已處於浮虧且本步續跌）：以平方虧損深度放大懲罰，水下反彈不給分
         loss_step_pen = 0.0
         if w2_loss > 0.0 and pnl_z_prev < 0.0 and gross_p_return < 0.0:
             loss_depth_prev = max(-float(pnl_z_prev), float(dd_z_prev))
@@ -281,6 +438,7 @@ class State_time_step(BasicState):
                 * (-float(gross_p_return))
             )
 
+        # 3. 虧損區間持倉失血（本步結束後仍處於浮虧）：依倉位平方、虧損深度平方與事前波動度逐棒扣分
         loss_hold_pen = 0.0
         if w2_hold > 0.0 and pnl_z_post < 0.0:
             loss_depth_post = max(-float(pnl_z_post), float(dd_z_post))
@@ -347,9 +505,9 @@ class State_time_step(BasicState):
         self.equity = float(np.exp(self.cum_log_return))
         self.net_pnl_pct = float((self.equity - 1.0) * 100.0)
 
-        # Evaluate causal ex-ante sigma_{t-1} & pre-step portfolio state BEFORE updating entry/peak
+        # Evaluate causal ex-ante sigma_{t-1} & pre-step bounded reward gates BEFORE updating entry/peak
         sigma_prev = self._current_sigma_prev()
-        _, pnl_z_prev, dd_z_prev = encode_portfolio_features(
+        pnl_z_prev, dd_z_prev = encode_reward_pnl_gates(
             position=prev_pos,
             prev_close=safe_prev_close,
             avg_entry_price=self.avg_entry_price,
@@ -374,8 +532,8 @@ class State_time_step(BasicState):
                 ) / target_pos
             self.peak_close_price = max(float(self.peak_close_price), close_price)
 
-        # Evaluate post-step portfolio state using the same ex-ante sigma_{t-1}
-        _, pnl_z_post, dd_z_post = encode_portfolio_features(
+        # Evaluate post-step bounded reward gates using the same ex-ante sigma_{t-1}
+        pnl_z_post, dd_z_post = encode_reward_pnl_gates(
             position=target_pos,
             prev_close=close_price,
             avg_entry_price=self.avg_entry_price,
@@ -394,11 +552,10 @@ class State_time_step(BasicState):
             dd_z_post=dd_z_post,
             sigma_prev=sigma_prev,
         )
-        loss_total_pen = loss_step_pen + loss_hold_pen
-        w2_shaping = gain_bonus - loss_total_pen
-
+        
+        w2_shaping = gain_bonus - loss_step_pen + loss_hold_pen
         self.last_w2_gain_bonus = gain_bonus
-        self.last_w2_loss_penalty = loss_total_pen
+        self.last_w2_loss_penalty = loss_step_pen + loss_hold_pen
         self.last_w2_shaping = w2_shaping
 
         # Advance causal EWMA variance state with current bar close-to-close return for step t+1
@@ -425,8 +582,9 @@ class State_time_step(BasicState):
 
     def encode(self):
         """
-        Encodes observation dict {"states": data_res} (13 market + 3 portfolio = 16 dims)
-        using vectorized NumPy slicing without look-ahead bias.
+        Encodes observation dict {"states": data_res} (13 market + portfolio_feature_dim
+        log-spaced PLE channels, default 26 dims) using vectorized NumPy slicing without
+        look-ahead bias.
         """
         data_res = np.zeros(shape=self.getStateShape(), dtype=np.float32)
 
@@ -436,19 +594,16 @@ class State_time_step(BasicState):
         for idx, field in enumerate(self.info_list):
             data_res[:, idx] = getattr(self._prices, field)[start:end]
 
-        pos, pnl_z, dd_z = encode_portfolio_features(
+        portfolio_vec = encode_portfolio_features(
             position=self.position,
             prev_close=self._prev_close,
             avg_entry_price=self.avg_entry_price,
             peak_close_price=self.peak_close_price,
             sigma_prev=self._current_sigma_prev(),
-            pnl_sigma_scale=self.portfolio_pnl_sigma_scale,
-            dd_sigma_scale=self.portfolio_dd_sigma_scale,
+            ple_knots=self.portfolio_ple_knots,
         )
         p_start = len(self.info_list)
-        data_res[:, p_start] = pos  # Position ratio in [0, 1]
-        data_res[:, p_start + 1] = pnl_z  # Normalized unrealized profit and loss z-score in (-1, 1)
-        data_res[:, p_start + 2] = dd_z  # Normalized trailing drawdown z-score in [0, 1)
+        data_res[:, p_start:] = portfolio_vec  # Broadcast [position, gain_ple, loss_ple, dd_ple] in [0, 1]^D
 
         return {"states": data_res}
 
@@ -545,6 +700,13 @@ class TrainingEnv(BaseTradingEnv):
         )
         self._data_cache = preloaded_data if preloaded_data is not None else {}
 
+        ple_knots = validate_ple_knots(cfg_training.PORTFOLIO_PLE_KNOTS)
+        expected_port_dim = portfolio_feature_dim_from_knots(ple_knots)
+        assert int(cfg_training.PORTFOLIO_DIM) == expected_port_dim, (
+            f"PORTFOLIO_DIM ({cfg_training.PORTFOLIO_DIM}) must match "
+            f"1 + 3 * (len(PORTFOLIO_PLE_KNOTS) + 1) = {expected_port_dim}"
+        )
+
         state_params = {
             "bars_count": cfg_training.BARS_COUNT,
             "commission_perc": cfg_training.MODEL_DEFAULT_COMMISSION_PERC_TRAING,
@@ -560,6 +722,7 @@ class TrainingEnv(BaseTradingEnv):
             "weight_scale": cfg_training.WEIGHT_SCALE,
             "portfolio_pnl_sigma_scale": cfg_training.PORTFOLIO_PNL_SIGMA_SCALE,
             "portfolio_dd_sigma_scale": cfg_training.PORTFOLIO_DD_SIGMA_SCALE,
+            "portfolio_ple_knots": ple_knots,
         }
 
         super().__init__(state=State_time_step(**state_params))
