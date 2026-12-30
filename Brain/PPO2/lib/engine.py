@@ -91,10 +91,9 @@ class PPO2Engine:
         self.portfolio_pnl_sigma_scale = float(self.cfg.PORTFOLIO_PNL_SIGMA_SCALE)
         self.portfolio_dd_sigma_scale = float(self.cfg.PORTFOLIO_DD_SIGMA_SCALE)
         self.w1_step_return = float(self.cfg.W1_STEP_RETURN)
-        self.w2_downside_ratio = float(self.cfg.W2_DOWNSIDE_RATIO)
-        self.w3_dd_ratio = float(self.cfg.W3_DD_RATIO)
-        self.w4_profit_run_ratio = float(self.cfg.W4_PROFIT_RUN_RATIO)
-        self.downside_clip_sigma = float(self.cfg.DOWNSIDE_CLIP_SIGMA)
+        self.w2_gain_ratio = float(self.cfg.W2_GAIN_RATIO)
+        self.w2_loss_ratio = float(self.cfg.W2_LOSS_RATIO)
+        self.w2_loss_hold_ratio = float(self.cfg.W2_LOSS_HOLD_RATIO)
         self.weight_scale = float(self.cfg.WEIGHT_SCALE)
         self.episode_steps = int(self.cfg.EPISODE_STEPS)
         self.init_log_std = float(getattr(self.cfg, "INIT_LOG_STD", 0.0))
@@ -128,7 +127,6 @@ class PPO2Engine:
         self.target_symbols: List[str] = []
         self.symbol_file_map: Dict[str, str] = {}
         self.agent: Optional[PPO2Agent] = None
-        self.evaluator: Optional[PPO2Evaluator] = None
         self.last_leaderboard_df: Optional[pd.DataFrame] = None
         self.last_selection_summary: Optional[Dict[str, Any]] = None
         self._cached_test_data: Dict[str, Tuple[Prices, np.ndarray]] = {}
@@ -320,11 +318,10 @@ class PPO2Engine:
             deadzone_threshold=self.deadzone_threshold,
             rebalance_threshold=self.rebalance_threshold,
             w1_step_return=self.w1_step_return,
-            w2_downside_ratio=self.w2_downside_ratio,
-            downside_clip_sigma=self.downside_clip_sigma,
+            w2_gain_ratio=self.w2_gain_ratio,
+            w2_loss_ratio=self.w2_loss_ratio,
+            w2_loss_hold_ratio=self.w2_loss_hold_ratio,
             weight_scale=self.weight_scale,
-            w3_dd_ratio=self.w3_dd_ratio,
-            w4_profit_run_ratio=self.w4_profit_run_ratio,
             portfolio_pnl_sigma_scale=self.portfolio_pnl_sigma_scale,
             portfolio_dd_sigma_scale=self.portfolio_dd_sigma_scale,
         )
@@ -510,15 +507,14 @@ class PPO2Engine:
             commission_perc=self.commission_perc,
             default_slippage=self.default_slippage,
             w1_step_return=self.w1_step_return,
-            w2_downside_ratio=self.w2_downside_ratio,
-            downside_clip_sigma=self.downside_clip_sigma,
+            w2_gain_ratio=self.w2_gain_ratio,
+            w2_loss_ratio=self.w2_loss_ratio,
+            w2_loss_hold_ratio=self.w2_loss_hold_ratio,
             weight_scale=self.weight_scale,
             episode_steps=self.episode_steps,
             test_start_date=effective_start,
             test_end_date=effective_end,
             eval_batch_size=self.eval_batch_size,
-            w3_dd_ratio=self.w3_dd_ratio,
-            w4_profit_run_ratio=self.w4_profit_run_ratio,
             portfolio_pnl_sigma_scale=self.portfolio_pnl_sigma_scale,
             portfolio_dd_sigma_scale=self.portfolio_dd_sigma_scale,
         )
@@ -730,13 +726,12 @@ class PPO2Engine:
             commission_perc=self.commission_perc,
             default_slippage=self.default_slippage,
             w1_step_return=self.w1_step_return,
-            w2_downside_ratio=self.w2_downside_ratio,
-            downside_clip_sigma=self.downside_clip_sigma,
+            w2_gain_ratio=self.w2_gain_ratio,
+            w2_loss_ratio=self.w2_loss_ratio,
+            w2_loss_hold_ratio=self.w2_loss_hold_ratio,
             weight_scale=self.weight_scale,
             episode_steps=self.episode_steps,
             eval_batch_size=self.eval_batch_size,
-            w3_dd_ratio=self.w3_dd_ratio,
-            w4_profit_run_ratio=self.w4_profit_run_ratio,
             portfolio_pnl_sigma_scale=self.portfolio_pnl_sigma_scale,
             portfolio_dd_sigma_scale=self.portfolio_dd_sigma_scale,
         )
@@ -787,13 +782,12 @@ class PPO2Engine:
                 commission_perc=self.commission_perc,
                 default_slippage=self.default_slippage,
                 w1_step_return=self.w1_step_return,
-                w2_downside_ratio=self.w2_downside_ratio,
-                downside_clip_sigma=self.downside_clip_sigma,
+                w2_gain_ratio=self.w2_gain_ratio,
+                w2_loss_ratio=self.w2_loss_ratio,
+                w2_loss_hold_ratio=self.w2_loss_hold_ratio,
                 weight_scale=self.weight_scale,
                 episode_steps=self.episode_steps,
                 eval_batch_size=self.eval_batch_size,
-                w3_dd_ratio=self.w3_dd_ratio,
-                w4_profit_run_ratio=self.w4_profit_run_ratio,
                 portfolio_pnl_sigma_scale=self.portfolio_pnl_sigma_scale,
                 portfolio_dd_sigma_scale=self.portfolio_dd_sigma_scale,
             )

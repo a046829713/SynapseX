@@ -101,15 +101,14 @@ class PPO2Evaluator:
         commission_perc: float = 0.00045,
         default_slippage: float = 0.00025,
         w1_step_return: float = 1.0,
-        w2_downside_ratio: float = 0.008,
-        downside_clip_sigma: float = 5.0,
+        w2_gain_ratio: float = 0.25,
+        w2_loss_ratio: float = 0.35,
+        w2_loss_hold_ratio: float = 0.004,
         weight_scale: float = 100.0,
         episode_steps: int = 500,
         test_start_date: Optional[str] = None,
         test_end_date: Optional[str] = None,
         eval_batch_size: int = 64,
-        w3_dd_ratio: float = 0.15,
-        w4_profit_run_ratio: float = 0.15,
         portfolio_pnl_sigma_scale: float = DEFAULT_PORTFOLIO_PNL_SIGMA_SCALE,
         portfolio_dd_sigma_scale: float = DEFAULT_PORTFOLIO_DD_SIGMA_SCALE,
     ):
@@ -121,10 +120,9 @@ class PPO2Evaluator:
         self.commission_perc = commission_perc
         self.default_slippage = default_slippage
         self.w1_step_return = w1_step_return
-        self.w2_downside_ratio = float(w2_downside_ratio)
-        self.w3_dd_ratio = float(w3_dd_ratio)
-        self.w4_profit_run_ratio = float(w4_profit_run_ratio)
-        self.downside_clip_sigma = float(downside_clip_sigma)
+        self.w2_gain_ratio = float(w2_gain_ratio)
+        self.w2_loss_ratio = float(w2_loss_ratio)
+        self.w2_loss_hold_ratio = float(w2_loss_hold_ratio)
         self.weight_scale = float(weight_scale)
         self.portfolio_pnl_sigma_scale = float(portfolio_pnl_sigma_scale)
         self.portfolio_dd_sigma_scale = float(portfolio_dd_sigma_scale)
@@ -147,11 +145,10 @@ class PPO2Evaluator:
             deadzone_threshold=self.deadzone_threshold,
             rebalance_threshold=self.rebalance_threshold,
             w1_step_return=self.w1_step_return,
-            w2_downside_ratio=self.w2_downside_ratio,
-            downside_clip_sigma=self.downside_clip_sigma,
+            w2_gain_ratio=self.w2_gain_ratio,
+            w2_loss_ratio=self.w2_loss_ratio,
+            w2_loss_hold_ratio=self.w2_loss_hold_ratio,
             weight_scale=self.weight_scale,
-            w3_dd_ratio=self.w3_dd_ratio,
-            w4_profit_run_ratio=self.w4_profit_run_ratio,
             portfolio_pnl_sigma_scale=self.portfolio_pnl_sigma_scale,
             portfolio_dd_sigma_scale=self.portfolio_dd_sigma_scale,
         )

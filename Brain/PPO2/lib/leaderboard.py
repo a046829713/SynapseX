@@ -114,16 +114,28 @@ class LeaderboardManager:
         """
         Evaluates checkpoint against fail-fast hard gates.
         """
+        # 1. 無有效評估標的：回測標的數 <= 0（資料缺失或全部標的回測失敗），無法評定模型表現
         if evaluated_symbols <= 0:
             return False, "FAIL:no_symbols"
+        # 2. 空倉崩潰（Flat Collapse）：跨標的平均持倉曝險比例 < 1%（Position 範圍 [0, 1]），
+        #    代表策略幾乎全程空手躺平以規避波動或手續費，缺乏實質交易行為
         if mean_exposure < 0.01:
             return False, "FAIL:flat_collapse"
+        # 3. 被動買進持有崩潰（Passive Buy-and-Hold Collapse）：平均持倉 > 95% 且日均換手率 < 0.5%（0.005），
+        #    代表模型退化成全程滿倉死抱、幾乎不調倉，沒有實質的擇時或動態部位管理能力
         if mean_daily_turnover < 0.005 and mean_exposure > 0.95:
             return False, "FAIL:passive_bh_collapse"
+        # 4. 最大回撤過大（Excessive MDD）：跨標的的最大回撤（Max Drawdown, %）中位數高於門檻（預設 35.0%），
+        #    代表策略下檔風控不足、承受過高的本金虧損風險
         if median_mdd_pct > self.config.max_mdd_gate_pct:
             return False, "FAIL:excessive_mdd"
+        # 5. 跨標的廣度不足（Low Breadth）：1 倍交易成本下「相對同曝險 B&H 基準有正超額報酬（ir_1x > 0）」的標的佔比
+        #    低於門檻（預設 50%），代表策略可能只靠少數標的得分，缺乏跨市場泛化能力
         if beat_bh_ratio < self.config.min_beat_bh_ratio:
             return False, "FAIL:low_breadth"
+        # 6. 雙倍成本壓力測試未通過（Negative 2x-Cost IR）：將交易成本（手續費+滑價）放大為 2 倍後，
+        #    跨標的年化資訊比率（ir_2x）的四分位距平均（IQM，去頭尾各 25% 取中間 50% 平均）仍 <= 0，
+        #    代表策略的 Alpha 不夠厚實，難以承受實盤較高滑價與成本磨損
         if iqm_ir_2x <= 0.0:
             return False, "FAIL:negative_ir_2x"
         return True, "PASS"

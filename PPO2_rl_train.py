@@ -6,8 +6,6 @@ from typing import Optional, Dict, Any, Tuple
 import hydra
 import numpy as np
 import torch
-import torch.nn.functional as F
-import torch.optim as optim
 from omegaconf import DictConfig, OmegaConf
 from Brain.Common.DataFeature import OriginalDataFeature
 from Brain.Common.PytorchModelTool import ModelTool
@@ -140,42 +138,6 @@ class PPO2:
                 name="slippage",
             )
             if getattr(self.cfg_training, "ENABLE_SLIPPAGE_ANNEALING", False)
-            else None
-        )
-        self.downside_annealer: Optional[ScalarAnnealer] = (
-            ScalarAnnealer(
-                start_value=float(self.cfg_training.W2_DOWNSIDE_START),
-                target_value=float(self.cfg_training.W2_DOWNSIDE_TARGET),
-                start_iter=int(self.cfg_training.DOWNSIDE_ANNEAL_START_ITER),
-                end_iter=int(self.cfg_training.DOWNSIDE_ANNEAL_END_ITER),
-                schedule=str(self.cfg_training.DOWNSIDE_SCHEDULE),
-                name="downside_ratio",
-            )
-            if getattr(self.cfg_training, "ENABLE_DOWNSIDE_ANNEALING", False)
-            else None
-        )
-        self.dd_annealer: Optional[ScalarAnnealer] = (
-            ScalarAnnealer(
-                start_value=float(self.cfg_training.W3_DD_START),
-                target_value=float(self.cfg_training.W3_DD_TARGET),
-                start_iter=int(self.cfg_training.DD_ANNEAL_START_ITER),
-                end_iter=int(self.cfg_training.DD_ANNEAL_END_ITER),
-                schedule=str(self.cfg_training.DD_SCHEDULE),
-                name="dd_ratio",
-            )
-            if getattr(self.cfg_training, "ENABLE_DD_ANNEALING", False)
-            else None
-        )
-        self.profit_run_annealer: Optional[ScalarAnnealer] = (
-            ScalarAnnealer(
-                start_value=float(self.cfg_training.W4_PROFIT_RUN_START),
-                target_value=float(self.cfg_training.W4_PROFIT_RUN_TARGET),
-                start_iter=int(self.cfg_training.PROFIT_RUN_ANNEAL_START_ITER),
-                end_iter=int(self.cfg_training.PROFIT_RUN_ANNEAL_END_ITER),
-                schedule=str(self.cfg_training.PROFIT_RUN_SCHEDULE),
-                name="profit_run_ratio",
-            )
-            if getattr(self.cfg_training, "ENABLE_PROFIT_RUN_ANNEALING", False)
             else None
         )
         if getattr(self.cfg_training, "ENABLE_LR_ANNEALING", False):
@@ -564,14 +526,6 @@ class PPO2:
             "adv_floor_active": adv_floor_active,
         }
 
-    def checkgrad(self, model: nn.Module):
-        # 打印梯度統計數據
-        for name, param in model.named_parameters():
-            if param.grad is not None:
-                print(
-                    f"Layer: {name}, Grad Min: {param.grad.min()}, Grad Max: {param.grad.max()}, Grad Mean: {param.grad.mean()}"
-                )
-
     def train(self):
         num_workers = self.num_workers
         horizon_steps = self.cfg_training.HORIZON_STEPS
@@ -597,9 +551,8 @@ class PPO2:
         episode_turnover = np.zeros(num_workers, dtype=np.float64)
         episode_abs_pos_sum = np.zeros(num_workers, dtype=np.float64)
         episode_mid_pos_steps = np.zeros(num_workers, dtype=np.int64)
-        episode_downside_pen = np.zeros(num_workers, dtype=np.float64)
-        episode_dd_pen = np.zeros(num_workers, dtype=np.float64)
-        episode_profit_run_bon = np.zeros(num_workers, dtype=np.float64)
+        episode_w2_gain = np.zeros(num_workers, dtype=np.float64)
+        episode_w2_loss = np.zeros(num_workers, dtype=np.float64)
         episode_steps = np.zeros(num_workers, dtype=np.int64)
         episode_count = 0
         total_steps = 0
@@ -614,11 +567,15 @@ class PPO2:
         recent_episode_avg_abs_pos = []
         recent_episode_mid_pos_pct = []
         recent_episode_step_delta = []
-        recent_episode_downside_pen = []
-        recent_episode_dd_pen = []
-        recent_episode_profit_run_bon = []
+        recent_episode_w2_gain = []
+        recent_episode_w2_loss = []
 
         total_rollout_steps = num_workers * horizon_steps
+        weight_scale = float(self.cfg_training.WEIGHT_SCALE)
+        w2_gain_ratio = float(self.cfg_training.W2_GAIN_RATIO)
+        w2_loss_ratio = float(self.cfg_training.W2_LOSS_RATIO)
+        w2_loss_hold_ratio = float(self.cfg_training.W2_LOSS_HOLD_RATIO)
+
         current_lr = (
             self.lr_annealer.compute(iteration)
             if self.lr_annealer is not None
@@ -643,33 +600,6 @@ class PPO2:
         self.vec_env.set_slippage(current_slip)
         last_slip = current_slip
 
-        current_w2 = (
-            self.downside_annealer.compute(iteration)
-            if self.downside_annealer is not None
-            else float(self.cfg_training.W2_DOWNSIDE_RATIO)
-        )
-        self.vec_env.set_downside_ratio(current_w2)
-        last_w2 = current_w2
-        downside_reward_scale = float(self.cfg_training.WEIGHT_SCALE) * current_w2
-
-        current_w3 = (
-            self.dd_annealer.compute(iteration)
-            if self.dd_annealer is not None
-            else float(self.cfg_training.W3_DD_RATIO)
-        )
-        self.vec_env.set_dd_ratio(current_w3)
-        last_w3 = current_w3
-        dd_reward_scale = float(self.cfg_training.WEIGHT_SCALE) * current_w3
-
-        current_w4 = (
-            self.profit_run_annealer.compute(iteration)
-            if self.profit_run_annealer is not None
-            else float(self.cfg_training.W4_PROFIT_RUN_RATIO)
-        )
-        self.vec_env.set_profit_run_ratio(current_w4)
-        last_w4 = current_w4
-        profit_run_reward_scale = float(self.cfg_training.WEIGHT_SCALE) * current_w4
-
         print(f"\n{'=' * 30} Starting Multi-Instrument PPO2 Training {'=' * 30}")
         print(
             f"Workers: {num_workers} | Horizon/Worker: {horizon_steps} | "
@@ -679,9 +609,7 @@ class PPO2:
             f"Initial LR: {current_lr:.2e} | "
             f"Initial Comm: {current_comm * 10000:.1f}bps | "
             f"Initial Slip: {current_slip * 10000:.1f}bps | "
-            f"Initial W2: {current_w2:.4f} | "
-            f"Initial W3: {current_w3:.4f} | "
-            f"Initial W4: {current_w4:.4f}"
+            f"W2[gain/loss/hold]: {w2_gain_ratio:.3f}/{w2_loss_ratio:.3f}/{w2_loss_hold_ratio:.4f}"
         )
 
         try:
@@ -703,33 +631,6 @@ class PPO2:
                     if current_slip != last_slip:
                         self.vec_env.set_slippage(current_slip)
                         last_slip = current_slip
-
-                if self.downside_annealer is not None:
-                    current_w2 = self.downside_annealer.compute(iteration)
-                    if current_w2 != last_w2:
-                        self.vec_env.set_downside_ratio(current_w2)
-                        last_w2 = current_w2
-                        downside_reward_scale = (
-                            float(self.cfg_training.WEIGHT_SCALE) * current_w2
-                        )
-
-                if self.dd_annealer is not None:
-                    current_w3 = self.dd_annealer.compute(iteration)
-                    if current_w3 != last_w3:
-                        self.vec_env.set_dd_ratio(current_w3)
-                        last_w3 = current_w3
-                        dd_reward_scale = (
-                            float(self.cfg_training.WEIGHT_SCALE) * current_w3
-                        )
-
-                if self.profit_run_annealer is not None:
-                    current_w4 = self.profit_run_annealer.compute(iteration)
-                    if current_w4 != last_w4:
-                        self.vec_env.set_profit_run_ratio(current_w4)
-                        last_w4 = current_w4
-                        profit_run_reward_scale = (
-                            float(self.cfg_training.WEIGHT_SCALE) * current_w4
-                        )
 
                 # 1. Rollout sampling across all N workers
                 for _ in range(horizon_steps):
@@ -781,14 +682,11 @@ class PPO2:
                         episode_abs_pos_sum[w_idx] += pos_w
                         if 0.10 < pos_w < 0.90:
                             episode_mid_pos_steps[w_idx] += 1
-                        episode_downside_pen[w_idx] += downside_reward_scale * float(
-                            info_w.get("downside_penalty", 0.0)
+                        episode_w2_gain[w_idx] += weight_scale * float(
+                            info_w.get("w2_gain_bonus", 0.0)
                         )
-                        episode_dd_pen[w_idx] += dd_reward_scale * float(
-                            info_w.get("dd_penalty", 0.0)
-                        )
-                        episode_profit_run_bon[w_idx] += profit_run_reward_scale * float(
-                            info_w.get("profit_run_bonus", 0.0)
+                        episode_w2_loss[w_idx] += weight_scale * float(
+                            info_w.get("w2_loss_penalty", 0.0)
                         )
                     episode_steps += 1
                     total_steps += num_workers
@@ -810,9 +708,8 @@ class PPO2:
                             step_delta_i = (
                                 float(turnover_i / trades_i) if trades_i > 0 else 0.0
                             )
-                            down_pen_i = float(episode_downside_pen[i])
-                            dd_pen_i = float(episode_dd_pen[i])
-                            run_bon_i = float(episode_profit_run_bon[i])
+                            w2_gain_i = float(episode_w2_gain[i])
+                            w2_loss_i = float(episode_w2_loss[i])
 
                             recent_episode_returns.append(ret_i)
                             recent_episode_net_pnl_pct.append(net_pnl_pct_i)
@@ -821,9 +718,8 @@ class PPO2:
                             recent_episode_avg_abs_pos.append(avg_abs_pos_i)
                             recent_episode_mid_pos_pct.append(mid_pos_pct_i)
                             recent_episode_step_delta.append(step_delta_i)
-                            recent_episode_downside_pen.append(down_pen_i)
-                            recent_episode_dd_pen.append(dd_pen_i)
-                            recent_episode_profit_run_bon.append(run_bon_i)
+                            recent_episode_w2_gain.append(w2_gain_i)
+                            recent_episode_w2_loss.append(w2_loss_i)
 
                             sym = infos[i].get("instrument", current_symbols[i])
                             pos = infos[i].get("position", 0.0)
@@ -833,9 +729,8 @@ class PPO2:
                                 f"NetPnL: {net_pnl_pct_i:+.2f}% | Cost: {cost_pct_i:.2f}% | "
                                 f"Trades: {trades_i:03d} | Turnover: {turnover_i:5.2f} | "
                                 f"Avg|Pos|: {avg_abs_pos_i:.2f} | MidPos: {mid_pos_pct_i:4.1f}% | "
-                                f"DownPen: {down_pen_i:.4f} | DDPen: {dd_pen_i:.4f} | "
-                                f"RunBon: {run_bon_i:.4f} | End Pos: {pos:+.2f} | "
-                                f"TotalSteps: {total_steps:07d}"
+                                f"W2Gain: {w2_gain_i:+.4f} | W2Loss: {w2_loss_i:.4f} | "
+                                f"End Pos: {pos:+.2f} | TotalSteps: {total_steps:07d}"
                             )
                             # Reset worker i with next symbol from round-robin queue
                             next_sym = self.symbol_queue.get_next()
@@ -848,9 +743,8 @@ class PPO2:
                             episode_turnover[i] = 0.0
                             episode_abs_pos_sum[i] = 0.0
                             episode_mid_pos_steps[i] = 0
-                            episode_downside_pen[i] = 0.0
-                            episode_dd_pen[i] = 0.0
-                            episode_profit_run_bon[i] = 0.0
+                            episode_w2_gain[i] = 0.0
+                            episode_w2_loss[i] = 0.0
                             episode_steps[i] = 0
 
                 # 2. Compute Bootstrap value & GAE
@@ -893,9 +787,8 @@ class PPO2:
                     avg_pos_100_str = f"{np.mean(recent_episode_avg_abs_pos[-100:]):.2f}"
                     mid_pos_100_str = f"{np.mean(recent_episode_mid_pos_pct[-100:]):.1f}%"
                     step_delta_100_str = f"{np.mean(recent_episode_step_delta[-100:]):.2f}"
-                    down_pen_100_str = f"{np.mean(recent_episode_downside_pen[-100:]):.4f}"
-                    dd_pen_100_str = f"{np.mean(recent_episode_dd_pen[-100:]):.4f}"
-                    run_bon_100_str = f"{np.mean(recent_episode_profit_run_bon[-100:]):.4f}"
+                    w2_gain_100_str = f"{np.mean(recent_episode_w2_gain[-100:]):+.4f}"
+                    w2_loss_100_str = f"{np.mean(recent_episode_w2_loss[-100:]):.4f}"
                 else:
                     avg_ret_str = "N/A"
                     med_ret_100_str = "N/A"
@@ -906,9 +799,8 @@ class PPO2:
                     avg_pos_100_str = "N/A"
                     mid_pos_100_str = "N/A"
                     step_delta_100_str = "N/A"
-                    down_pen_100_str = "N/A"
-                    dd_pen_100_str = "N/A"
-                    run_bon_100_str = "N/A"
+                    w2_gain_100_str = "N/A"
+                    w2_loss_100_str = "N/A"
 
                 upd_str = f"Upd: {metrics['n_updates']:02d}/{metrics['total_updates']:02d}"
                 if metrics["kl_early_stop"]:
@@ -917,9 +809,6 @@ class PPO2:
                 lr_str = f"LR: {current_lr:.2e}"
                 comm_str = f"Comm: {current_comm * 10000:.1f}bps"
                 slip_str = f"Slip: {current_slip * 10000:.1f}bps"
-                w2_str = f"W2: {current_w2:.4f}"
-                w3_str = f"W3: {current_w3:.4f}"
-                w4_str = f"W4: {current_w4:.4f}"
                 adv_std_str = f"AdvStd: {metrics['adv_std']:.4f}"
                 if metrics["adv_floor_active"]:
                     adv_std_str += f" [Floor {metrics['adv_denom']:.2f}]"
@@ -927,7 +816,6 @@ class PPO2:
                 print(
                     f"[Iter #{iteration:04d}] Steps: {total_steps:07d} | FPS: {fps:6.1f} | "
                     f"{upd_str} | {lr_str} | {comm_str} | {slip_str} | "
-                    f"{w2_str} | {w3_str} | {w4_str} | "
                     f"PiLoss: {metrics['policy_loss']:+.4f} | ValueLoss: {metrics['value_loss']:.4f} | "
                     f"Entropy: {metrics['entropy']:+.4f} | KL: {metrics['approx_kl']:.5f} | "
                     f"ClipFrac: {metrics['clipfrac']:.3f} | ExplainedVariance: {metrics['explained_variance']:+.3f} | "
@@ -942,8 +830,8 @@ class PPO2:
                     f"NetPnL(100): {net_pnl_100_str} | Cost(100): {cost_100_str} | "
                     f"Win(100): {win_100_str} | Trades(100): {trades_100_str} | "
                     f"Avg|Pos|(100): {avg_pos_100_str} | MidPos(100): {mid_pos_100_str} | "
-                    f"StepDelta(100): {step_delta_100_str} | DownPen(100): {down_pen_100_str} | "
-                    f"DDPen(100): {dd_pen_100_str} | RunBon(100): {run_bon_100_str}"
+                    f"StepDelta(100): {step_delta_100_str} | W2Gain(100): {w2_gain_100_str} | "
+                    f"W2Loss(100): {w2_loss_100_str}"
                 )
 
                 # 5. Checkpoint Saving

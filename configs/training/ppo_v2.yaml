@@ -24,30 +24,6 @@ SLIPPAGE_START: 0.0
 SLIPPAGE_TARGET: 0.0005
 SLIPPAGE_SCHEDULE: "cosine"
 
-# Downside Risk Penalty Annealing / Curriculum Learning Configuration (Delayed)
-ENABLE_DOWNSIDE_ANNEALING: true
-DOWNSIDE_ANNEAL_START_ITER: 8000
-DOWNSIDE_ANNEAL_END_ITER: 20000
-W2_DOWNSIDE_START: 0.0
-W2_DOWNSIDE_TARGET: 0.008
-DOWNSIDE_SCHEDULE: "cosine"
-
-# Quadratic-Depth Trailing Drawdown Penalty Annealing Configuration (Delayed)
-ENABLE_DD_ANNEALING: true
-DD_ANNEAL_START_ITER: 8000
-DD_ANNEAL_END_ITER: 20000
-W3_DD_START: 0.0
-W3_DD_TARGET: 0.15
-DD_SCHEDULE: "cosine"
-
-# Profit-Run New-High Bonus Annealing Configuration (Delayed)
-ENABLE_PROFIT_RUN_ANNEALING: true
-PROFIT_RUN_ANNEAL_START_ITER: 8000
-PROFIT_RUN_ANNEAL_END_ITER: 20000
-W4_PROFIT_RUN_START: 0.0
-W4_PROFIT_RUN_TARGET: 0.15
-PROFIT_RUN_SCHEDULE: "cosine"
-
 # Learning Rate Annealing / Late-Stage Fine-Tuning Configuration
 ENABLE_LR_ANNEALING: true
 LR_ANNEAL_START_ITER: 2000
@@ -103,10 +79,9 @@ SSM_CFG:
 DEADZONE_THRESHOLD: 0.03
 REBALANCE_THRESHOLD: 0.05
 W1_STEP_RETURN: 1.0
-W2_DOWNSIDE_RATIO: 0.008
-W3_DD_RATIO: 0.15
-W4_PROFIT_RUN_RATIO: 0.15
-DOWNSIDE_CLIP_SIGMA: 5.0
+W2_GAIN_RATIO: 0.25         # 獲利區雙向加速係數 (alpha_+)
+W2_LOSS_RATIO: 0.35         # 虧損區再跌重罰係數 (alpha_-, 須 > alpha_+ 以保零賭博漏洞)
+W2_LOSS_HOLD_RATIO: 0.004   # 虧損區每步持有流血係數 (beta)
 WEIGHT_SCALE: 100.0
 
 # Leaderboard & Checkpoint Selection Parameters
