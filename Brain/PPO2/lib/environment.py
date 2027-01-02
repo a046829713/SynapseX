@@ -343,7 +343,6 @@ class State_time_step(BasicState):
         avg_entry_price: float,
         peak_close_price: float,
         sigma_prev: float,
-        ple_knots: Optional[Sequence[float]] = None,
     ) -> np.ndarray:
         """
         編碼嚴格因果、O(1) 有界於 [0, 1]^D 之帳戶觀測狀態向量（以 0 為中心之對數 PLE + 開放尾桶）：
@@ -351,15 +350,6 @@ class State_time_step(BasicState):
         其中 D = 1 + 3 * (len(ple_knots) + 1)（預設 knots=(2, 6, 18) 時 D = 13）。
         空倉時嚴格回傳全零向量。
         """
-        if ple_knots is None:
-            encoder = self.ple_encoder
-        else:
-            knots = PLEThermometerEncoder.validate_knots(ple_knots)
-            encoder = (
-                self.ple_encoder
-                if knots == self.ple_encoder.knots
-                else PLEThermometerEncoder(knots)
-            )
         pos, raw_pnl_z, raw_dd_z = compute_portfolio_raw_z(
             position=position,
             prev_close=prev_close,
@@ -367,7 +357,7 @@ class State_time_step(BasicState):
             peak_close_price=peak_close_price,
             sigma_prev=sigma_prev,
         )
-        return encoder.encode_portfolio_z(
+        return self.ple_encoder.encode_portfolio_z(
             position=pos,
             raw_pnl_z=raw_pnl_z,
             raw_dd_z=raw_dd_z,

@@ -87,7 +87,7 @@ class PLEThermometerEncoder:
             elif m >= k:
                 bins.append(1.0)
             else:
-                bins.append(float((m - prev_k) / span))
+                bins.append((m - prev_k) / span)
 
         excess = max(0.0, m - self._last_knot)
         bins.append(
